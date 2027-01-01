@@ -1,7 +1,7 @@
 # batbut
 
-Engine browser ringan yang ditulis sendiri dalam Rust. Nama engine, crate, dan
-binary: **batbut** (huruf kecil). Repo: `git@github.com:batbut/batbut.git`,
+Tagline: **Ringan dan aman.** Engine browser yang ditulis sendiri dalam Rust. Nama
+engine, crate, dan binary: **batbut** (huruf kecil). Repo: `git@github.com:batbut/batbut.git`,
 branch `main`, publik.
 
 ## Aturan git
@@ -32,7 +32,11 @@ Semuanya berjalan di GitHub Actions lewat `.github/workflows/ci.yml`:
 ## Arah desain
 
 Target: web berbasis dokumen (Wikipedia, blog, berita, dokumentasi), bukan
-kompatibilitas penuh dengan Chromium. Prioritasnya hemat memori dan CPU.
+kompatibilitas penuh dengan Chromium. Prioritasnya sesuai tagline: hemat memori
+dan CPU, serta aman dari halaman yang tidak tepercaya. Target ringan dan aman per
+tahap ada di `README.md`.
+
+- Kode sendiri tidak memakai `unsafe`.
 
 - Buat sendiri: DOM, cascade style, layout, paint, manajemen tab.
 - Pakai library: `html5ever`, `cssparser`, `cosmic-text`, `winit`, dan
@@ -70,7 +74,7 @@ Batasan yang sudah diketahui:
 - CSS yang belum didukung tercantum di `README.md`. Aturan `@` dilewati utuh.
 - Flex, grid, dan tabel masih ditumpuk sebagai blok biasa (tahap 5).
 - `<sub>` dan `<sup>` tidak menambah tinggi baris seperti di Chromium.
-- Halaman belum bisa digulir (tahap 4).
+- Halaman belum bisa di-scroll (tahap 4).
 - Seluruh halaman di-layout sekaligus. HTML 1,2 MB memakai sekitar 21 MB dan
   1,3 detik CPU, hampir semuanya untuk pembentukan teks. Layout bertahap per
   layar adalah penghematan berikutnya yang paling besar.
