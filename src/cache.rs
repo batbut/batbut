@@ -18,7 +18,11 @@ const MAX_GUESSED_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Part of the limit that stays when files are removed to make room.
 const KEPT_PART: f64 = 0.8;
 
-const SIGNATURE: &str = "batbut cache 1";
+const SIGNATURE: &str = "batbut cache 2";
+/// What disks are divided into, so that even the smallest file takes this much.
+const BLOCK: u64 = 4096;
+/// Limit for the address and the headers of one response.
+const MAX_START: usize = 8 << 10;
 /// Everything that is needed to use the response again.
 const KEPT_HEADERS: [&str; 8] = [
     "age",
@@ -44,6 +48,8 @@ pub struct Headers(Vec<(String, String)>);
 
 /// A response found in the cache.
 pub struct Entry {
+    /// Whether it came from this computer or its network.
+    pub is_local: bool,
     pub headers: Headers,
     stored: SystemTime,
     body: BufReader<File>,
@@ -100,7 +106,8 @@ impl Cache {
         if line()? != SIGNATURE || line()? != key {
             return None;
         }
-        let stored = UNIX_EPOCH + Duration::from_secs(line()?.parse().ok()?);
+        let is_local = line()?.parse().ok()?;
+        let stored = UNIX_EPOCH.checked_add(Duration::from_secs(line()?.parse().ok()?))?;
         let length = line()?.parse().ok()?;
         let mut headers = Vec::new();
         loop {
@@ -113,6 +120,7 @@ impl Cache {
         }
         // A file that was cut off is as good as none.
         (total - read == length).then_some(Entry {
+            is_local,
             headers: Headers(headers),
             stored,
             body,
@@ -122,14 +130,23 @@ impl Cache {
 
     /// Keeps a response if that is allowed and useful. Problems with the disk
     /// only mean that it has to be downloaded again.
-    pub fn put(&self, key: &str, headers: &Headers, body: &[u8]) {
-        if headers.can_be_stored() {
-            let _ = self.write(key, headers, body);
-            let _ = self.make_room(body.len() as u64);
+    pub fn put(&self, key: &str, is_local: bool, headers: &Headers, body: &[u8]) {
+        if !headers.can_be_stored() {
+            return;
+        }
+        let now = seconds(SystemTime::now());
+        let length = body.len();
+        let mut start = format!("{SIGNATURE}\n{key}\n{is_local}\n{now}\n{length}\n");
+        for (name, value) in &headers.0 {
+            start.push_str(&format!("{name}: {value}\n"));
+        }
+        start.push('\n');
+        if start.len() <= MAX_START && self.write(key, start.as_bytes(), body).is_ok() {
+            let _ = self.make_room((start.len() + length) as u64);
         }
     }
 
-    fn write(&self, key: &str, headers: &Headers, body: &[u8]) -> io::Result<()> {
+    fn write(&self, key: &str, start: &[u8], body: &[u8]) -> io::Result<()> {
         // Written next to its place and then moved, so that others never see a
         // file that is not finished.
         static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -137,15 +154,8 @@ impl Cache {
         let name = format!("{}-{number}.tmp", std::process::id());
         let temporary = self.folder.join(name);
 
-        let now = seconds(SystemTime::now());
-        let mut start = format!("{SIGNATURE}\n{key}\n{now}\n{}\n", body.len());
-        for (name, value) in &headers.0 {
-            start.push_str(&format!("{name}: {value}\n"));
-        }
-        start.push('\n');
-
         let written = File::create(&temporary).and_then(|mut file| {
-            file.write_all(start.as_bytes())?;
+            file.write_all(start)?;
             file.write_all(body)
         });
         let moved = written.and_then(|()| fs::rename(&temporary, self.path(key)));
@@ -159,7 +169,7 @@ impl Cache {
     fn make_room(&self, added: u64) -> io::Result<()> {
         let mut size = self.size.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(size) = &mut *size {
-            *size += added;
+            *size += added.next_multiple_of(BLOCK);
             if *size <= self.limit {
                 return Ok(());
             }
@@ -170,7 +180,8 @@ impl Cache {
             let file = file?;
             let metadata = file.metadata()?;
             if metadata.is_file() {
-                files.push((metadata.modified()?, metadata.len(), file.path()));
+                let length = metadata.len().next_multiple_of(BLOCK);
+                files.push((metadata.modified()?, length, file.path()));
             }
         }
         let mut total: u64 = files.iter().map(|(_, length, _)| length).sum();
@@ -216,8 +227,8 @@ impl Entry {
 
 impl Headers {
     /// Takes the headers that matter from a response.
-    pub fn new<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Self {
-        let keep = |name: &&str| Some(((*name).to_owned(), get(name)?.to_owned()));
+    pub fn new(get: impl Fn(&str) -> Option<String>) -> Self {
+        let keep = |name: &&str| Some(((*name).to_owned(), get(name)?));
         Self(KEPT_HEADERS.iter().filter_map(keep).collect())
     }
 
@@ -297,7 +308,7 @@ impl Headers {
             // A server with a wrong clock should not make everything stale.
             .filter(|&seen| seen < DAY)
             .unwrap_or_default();
-        kept + said.max(seen) < self.lifetime()
+        kept.saturating_add(said.max(seen)) < self.lifetime()
     }
 }
 
@@ -308,7 +319,7 @@ fn seconds(time: SystemTime) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const NOON: &str = "Fri, 01 Jan 2027 12:00:00 GMT";
@@ -316,15 +327,15 @@ mod tests {
     fn headers(list: &[(&str, &str)]) -> Headers {
         Headers::new(|name| {
             let header = list.iter().find(|(header, _)| *header == name);
-            header.map(|(_, value)| *value)
+            header.map(|(_, value)| (*value).to_owned())
         })
     }
 
     /// An empty folder that is removed again at the end.
-    struct Folder(PathBuf);
+    pub(crate) struct Folder(pub(crate) PathBuf);
 
     impl Folder {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let name = format!("batbut-test-{}-{name}", std::process::id());
             Self(std::env::temp_dir().join(name))
         }
@@ -377,6 +388,14 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_age_is_just_old() {
+        let stored = httpdate::parse_http_date(NOON).unwrap();
+        let age = u64::MAX.to_string();
+        let headers = headers(&[("cache-control", "max-age=60"), ("age", &age)]);
+        assert!(!headers.is_fresh(stored, stored + Duration::from_secs(1)));
+    }
+
+    #[test]
     fn only_stores_what_is_allowed_and_useful() {
         let stored = |list: &[(&str, &str)]| headers(list).can_be_stored();
         assert!(stored(&[("etag", "x")]));
@@ -393,11 +412,12 @@ mod tests {
     #[test]
     fn keeps_responses_and_notices_damage() {
         let folder = Folder::new("responses");
-        let cache = Cache::open(folder.0.clone(), 1000).unwrap();
+        let cache = Cache::open(folder.0.clone(), 10_000).unwrap();
         let headers = headers(&[("etag", "\"a: b\""), ("cache-control", "max-age=60")]);
         assert!(cache.get("key").is_none());
-        cache.put("key", &headers, b"line\n\nbody");
+        cache.put("key", true, &headers, b"line\n\nbody");
         let entry = cache.get("key").unwrap();
+        assert!(entry.is_local);
         assert_eq!(entry.headers, headers);
         assert!(entry.is_fresh());
         assert_eq!(entry.read().unwrap(), b"line\n\nbody");
@@ -415,21 +435,48 @@ mod tests {
     #[test]
     fn removes_the_oldest_files_when_full() {
         let folder = Folder::new("full");
-        let cache = Cache::open(folder.0.clone(), 5000).unwrap();
+        let cache = Cache::open(folder.0.clone(), 18_000).unwrap();
         let headers = headers(&[("etag", "x")]);
         for i in 0..4 {
-            cache.put(&i.to_string(), &headers, &[0; 1000]);
+            cache.put(&i.to_string(), false, &headers, &[0; 1000]);
             let file = File::options().write(true).open(cache.path(&i.to_string()));
             let time = UNIX_EPOCH + Duration::from_secs(1000 * (i + 1));
             file.unwrap().set_modified(time).unwrap();
         }
         // Used just now, so it stays.
         assert!(cache.get("0").is_some());
-        cache.put("4", &headers, &[0; 1000]);
+        cache.put("4", false, &headers, &[0; 1000]);
         let left: Vec<_> = (0..5)
             .filter(|i| cache.get(&i.to_string()).is_some())
             .collect();
         assert_eq!(left, [0, 3, 4]);
+    }
+
+    #[test]
+    fn small_files_take_space_too() {
+        let headers = headers(&[("etag", "x")]);
+        // Disks are divided into blocks of 4 KB. The address is in the file too,
+        // so a long one needs a second block.
+        for (length, most) in [(1, 10), (5000, 5)] {
+            let folder = Folder::new("small");
+            let cache = Cache::open(folder.0.clone(), 40_960).unwrap();
+            for i in 0..50 {
+                let address = format!("{i}{}", "x".repeat(length));
+                cache.put(&address, false, &headers, b"x");
+                let count = fs::read_dir(&folder.0).unwrap().count();
+                assert!(count <= most, "{count} of {length}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_addresses_and_headers_are_not_kept() {
+        let folder = Folder::new("long");
+        let cache = Cache::open(folder.0.clone(), 1 << 20).unwrap();
+        let long = "x".repeat(30_000);
+        cache.put(&long, false, &headers(&[("etag", "x")]), b"x");
+        cache.put("key", false, &headers(&[("etag", &long)]), b"x");
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 0);
     }
 
     #[test]

@@ -113,6 +113,16 @@ fn get(client: &Client, url: &Url) -> Result<Response, String> {
     response.map_err(|error| error.to_string())
 }
 
+/// For a page on the same server. Unlike pages, images of local servers are kept.
+fn get_image(client: &Client, url: &Url) -> Result<Response, String> {
+    let page = Origin {
+        url: url.clone(),
+        is_local: true,
+    };
+    let response = client.fetch(url, Kind::Image, Some(&page), false);
+    response.map_err(|error| error.to_string())
+}
+
 fn gzip(body: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(body).unwrap();
@@ -171,6 +181,34 @@ fn follows_redirects_but_not_forever() {
 }
 
 #[test]
+fn redirects_may_contain_other_characters() {
+    let server = Server::start(|path, _| match path {
+        "/a" => answer("301 Moved", &["Location: /caf\u{e9}?\u{e9}"], b""),
+        "/b" => b"301 Moved\r\nConnection: close\r\nLocation: /caf\xE9\r\n\r\n".to_vec(),
+        _ => answer("200 OK", &[], b"here"),
+    });
+    let client = Client::new("test", None);
+    for (path, target) in [("/a", "/caf%C3%A9?%C3%A9"), ("/b", "/caf%E9")] {
+        let response = get(&client, &server.url(path)).unwrap();
+        assert_eq!(response.url, server.url(target));
+    }
+}
+
+#[test]
+fn only_files_are_read() {
+    let client = Client::new("test", None);
+    let error = |path: &str| {
+        let url = Url::parse(&format!("file://{path}")).unwrap();
+        client.fetch(&url, Kind::Image, None, false).unwrap_err()
+    };
+    let folder = Url::from_file_path(env!("CARGO_MANIFEST_DIR")).unwrap();
+    assert_eq!(error(folder.path()).to_string(), "this is not a file");
+    // Others, such as `/dev/tty`, would keep us waiting forever.
+    #[cfg(unix)]
+    assert_eq!(error("/dev/null").to_string(), "this is not a file");
+}
+
+#[test]
 fn pages_on_the_web_cannot_reach_local_servers() {
     let server = Server::start(|_, _| answer("200 OK", &["Content-Type: image/png"], b"x"));
     let client = Client::new("test", None);
@@ -214,7 +252,7 @@ fn files_that_end_early_are_not_used() {
     let folder = TestCache::new("early");
     let client = folder.client();
     for _ in 0..2 {
-        assert!(get(&client, &server.url("/")).is_err());
+        assert!(get_image(&client, &server.url("/")).is_err());
     }
     assert_eq!(server.paths().len(), 2);
 }
@@ -239,7 +277,7 @@ fn cache_saves_requests_and_downloads() {
         ("/private", "new"),
     ] {
         for _ in 0..2 {
-            let response = get(&client, &server.url(path)).unwrap();
+            let response = get_image(&client, &server.url(path)).unwrap();
             assert_eq!(response.body, body.as_bytes());
             if path != "/private" {
                 assert_eq!(response.content_type, "text/plain");
@@ -250,17 +288,37 @@ fn cache_saves_requests_and_downloads() {
     assert_eq!(server.paths(), expected);
 
     // Without checking, when an image comes back into view.
-    let again = client.fetch(&server.url("/checked"), Kind::Document, None, true);
+    let page = |url| Origin {
+        url,
+        is_local: true,
+    };
+    let here = page(server.url("/"));
+    let again = client.fetch(&server.url("/checked"), Kind::Image, Some(&here), true);
     assert_eq!(again.unwrap().body, b"checked");
     assert_eq!(server.paths().len(), expected.len());
     // Other sites cannot find out what is in there.
-    let page = Origin {
-        url: Url::parse("http://other.test/").unwrap(),
-        is_local: true,
-    };
-    let other = client.fetch(&server.url("/fresh"), Kind::Document, Some(&page), false);
+    let other = page(Url::parse("http://other.test/").unwrap());
+    let other = client.fetch(&server.url("/fresh"), Kind::Image, Some(&other), false);
     assert!(other.is_ok());
     assert_eq!(server.paths().len(), expected.len() + 1);
+}
+
+#[test]
+fn every_cache_control_line_counts() {
+    let server = Server::start(|path, _| {
+        let header = match path {
+            "/a" => "Cache-Control: no-store",
+            _ => "Vary: *",
+        };
+        let headers = ["Cache-Control: max-age=60", "Vary: Accept", header];
+        answer("200 OK", &headers, b"x")
+    });
+    let folder = TestCache::new("lines");
+    let client = folder.client();
+    for path in ["/a", "/a", "/b", "/b"] {
+        get_image(&client, &server.url(path)).unwrap();
+    }
+    assert_eq!(server.paths(), ["/a", "/a", "/b", "/b"]);
 }
 
 /// A page with everything around it that a window would have.

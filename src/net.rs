@@ -14,12 +14,12 @@ use std::time::{Duration, Instant};
 
 use rustls::crypto::CryptoProvider;
 use ureq::config::Config;
-use ureq::http::{Uri, header};
+use ureq::http::{HeaderValue, Uri, header};
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
-use ureq::{Agent, Body};
-use url::{Host, Url};
+use ureq::{Agent, Body, Timeout};
+use url::Url;
 
 use crate::cache::{Cache, Headers};
 
@@ -35,6 +35,9 @@ const BLOCKED_PORTS: [u16; 83] = [
     993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667,
     6668, 6669, 6679, 6697, 10080,
 ];
+
+/// What names end with that only mean something in a local network.
+const LOCAL_NAMES: [&str; 4] = [".local", ".lan", ".home.arpa", ".internal"];
 
 /// Why something could not be loaded, in words for the user.
 #[derive(Debug)]
@@ -131,29 +134,29 @@ pub struct Response {
 }
 
 pub struct Client {
-    /// Connects to any address.
-    any: Agent,
-    /// Refuses addresses of this computer and its network.
+    /// Only connects to addresses on the internet.
     public: Agent,
-    addresses: Addresses,
+    /// Only connects to addresses of this computer and its network. Which of the
+    /// two got an answer is what tells where it is from: names can change their
+    /// addresses, and connections are used again.
+    local: Agent,
     cache: Option<Cache>,
 }
 
 impl Client {
     pub fn new(user_agent: &str, cache: Option<Cache>) -> Self {
         let addresses = Addresses::default();
-        let agent = |public_only| {
+        let agent = |is_local| {
             let resolver = CachingResolver {
                 addresses: addresses.clone(),
-                public_only,
+                is_local,
                 system: DefaultResolver::default(),
             };
             Agent::with_parts(config(user_agent), DefaultConnector::new(), resolver)
         };
         Self {
-            any: agent(false),
-            public: agent(true),
-            addresses,
+            public: agent(false),
+            local: agent(true),
             cache,
         }
     }
@@ -171,7 +174,10 @@ impl Client {
         match url.scheme() {
             "file" => read_file(url, kind),
             "data" => decode_data_url(url),
-            _ => self.fetch_web(url, kind, page, reuse),
+            _ => {
+                let deadline = Instant::now() + kind.max_time();
+                self.fetch_web(url, kind, page, reuse, deadline)
+            }
         }
     }
 
@@ -181,6 +187,7 @@ impl Client {
         kind: Kind,
         page: Option<&Origin>,
         reuse: bool,
+        deadline: Instant,
     ) -> Result<Response, Error> {
         // The user can go anywhere, but a page can only point into the local
         // network if that is where it comes from.
@@ -190,55 +197,66 @@ impl Client {
             let site = page.map_or(&url, |page| &page.url);
             let key = format!("{kind:?} {} {url}", site.host_str().unwrap_or_default());
             let cached = self.cache.as_ref().and_then(|cache| cache.get(&key));
-            let cached = match cached {
-                Some(entry) if reuse || entry.is_fresh() => {
-                    let headers = entry.headers.clone();
-                    return Ok(self.response(url, &headers, entry.read()?));
-                }
-                cached => cached,
-            };
-
-            let agent = if trusted { &self.any } else { &self.public };
-            let mut request = agent
-                .get(url.as_str())
-                .header(header::ACCEPT, kind.accept())
-                .config()
-                .timeout_global(Some(kind.max_time()))
-                .build();
-            if let Some(entry) = &cached {
-                for (condition, validator) in [
-                    (header::IF_NONE_MATCH, "etag"),
-                    (header::IF_MODIFIED_SINCE, "last-modified"),
-                ] {
-                    if let Some(validator) = entry.headers.get(validator) {
-                        request = request.header(condition, validator);
-                    }
+            // What is out of reach must not be found in the cache either.
+            let mut cached = cached.filter(|entry| trusted || !entry.is_local);
+            if let Some(entry) = cached.take_if(|entry| reuse || entry.is_fresh()) {
+                let (headers, is_local) = (entry.headers.clone(), entry.is_local);
+                if let Ok(body) = entry.read() {
+                    return Ok(response(url, is_local, &headers, body));
                 }
             }
-            let mut response = request.call()?;
 
-            let header = |name: &str| response.headers().get(name)?.to_str().ok();
-            let headers = Headers::new(header);
-            let status = response.status().as_u16();
+            let ask = |agent: &Agent, is_local| {
+                let mut request = agent
+                    .get(url.as_str())
+                    .header(header::ACCEPT, kind.accept())
+                    .config()
+                    .timeout_global(Some(deadline.saturating_duration_since(Instant::now())))
+                    .build();
+                if let Some(entry) = cached.as_ref().filter(|entry| entry.is_local == is_local) {
+                    for (condition, validator) in [
+                        (header::IF_NONE_MATCH, "etag"),
+                        (header::IF_MODIFIED_SINCE, "last-modified"),
+                    ] {
+                        if let Some(validator) = entry.headers.get(validator) {
+                            request = request.header(condition, validator);
+                        }
+                    }
+                }
+                request.call()
+            };
+            let (mut answer, is_local) = match ask(&self.public, false) {
+                // It has no address on the internet, or does not listen there.
+                Err(error) if trusted && is_out_of_reach(&error) => match ask(&self.local, true) {
+                    Err(ureq::Error::HostNotFound) => return Err(error.into()),
+                    answer => (answer?, true),
+                },
+                answer => (answer?, false),
+            };
+            // A local server must not vouch for the page of a website.
+            let cached = cached.filter(|entry| entry.is_local == is_local);
+
+            let headers = Headers::new(|name| header_value(answer.headers().get_all(name), name));
+            let status = answer.status().as_u16();
             if status == 304
                 && let Some(entry) = cached
             {
                 let mut updated = entry.headers.clone();
                 updated.update(headers);
                 let body = entry.read()?;
-                self.store(&key, &updated, &body);
-                return Ok(self.response(url, &updated, body));
+                self.store(&key, kind, is_local, &updated, &body);
+                return Ok(response(url, is_local, &updated, body));
             }
             if matches!(status, 301 | 302 | 303 | 307 | 308)
-                && let Some(location) = header("location")
+                && let Some(location) = answer.headers().get(header::LOCATION)
             {
-                let Ok(next) = url.join(location) else {
+                let Ok(next) = url.join(&percent_encode(location.as_bytes())) else {
                     return refuse("the server points to an address that makes no sense");
                 };
                 if !matches!(next.scheme(), "http" | "https") {
                     return refuse("the server points to something that is not on the web");
                 }
-                trusted = trusted && self.addresses.is_local(&url);
+                trusted = is_local;
                 url = permitted(next, kind, page)?;
                 if started_secure && url.scheme() != "https" {
                     return refuse("the server points to an address without encryption");
@@ -246,33 +264,67 @@ impl Client {
                 continue;
             }
 
-            let body = read_body(response.body_mut(), kind)?;
+            let body = read_body(answer.body_mut(), kind)?;
             if status == 200 {
-                self.store(&key, &headers, &body);
+                self.store(&key, kind, is_local, &headers, &body);
             } else if kind != Kind::Document || body.is_empty() {
                 return Err(Error(format!("the server answers with status {status}")));
             }
-            return Ok(self.response(url, &headers, body));
+            return Ok(response(url, is_local, &headers, body));
         }
         refuse("the server keeps pointing to other addresses")
     }
 
-    fn store(&self, key: &str, headers: &Headers, body: &[u8]) {
-        if let Some(cache) = &self.cache {
-            cache.put(key, headers, body);
+    /// Pages of local servers are not kept. They can use the network they are
+    /// shown in, and the cache may have them from another one, such as a café.
+    fn store(&self, key: &str, kind: Kind, is_local: bool, headers: &Headers, body: &[u8]) {
+        if let Some(cache) = &self.cache
+            && !(is_local && kind == Kind::Document)
+        {
+            cache.put(key, is_local, headers, body);
         }
     }
+}
 
-    fn response(&self, url: Url, headers: &Headers, body: Vec<u8>) -> Response {
-        let (content_type, charset) = parse_content_type(headers.get("content-type").unwrap_or(""));
-        Response {
-            is_local: self.addresses.is_local(&url),
-            url,
-            content_type,
-            charset,
-            body,
-        }
+/// Whether nothing answers at any address of a server.
+fn is_out_of_reach(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::HostNotFound | ureq::Error::Timeout(Timeout::Connect) => true,
+        ureq::Error::Io(error) => matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::AddrNotAvailable
+        ),
+        _ => false,
     }
+}
+
+fn response(url: Url, is_local: bool, headers: &Headers, body: Vec<u8>) -> Response {
+    let (content_type, charset) = parse_content_type(headers.get("content-type").unwrap_or(""));
+    Response {
+        url,
+        is_local,
+        content_type,
+        charset,
+        body,
+    }
+}
+
+/// The value of a header. Several lines with a list mean the same as one.
+fn header_value<'a>(
+    lines: impl IntoIterator<Item = &'a HeaderValue>,
+    name: &str,
+) -> Option<String> {
+    let mut lines = lines.into_iter();
+    if !matches!(name, "cache-control" | "vary") {
+        return Some(lines.next()?.to_str().ok()?.to_owned());
+    }
+    let lines: Vec<_> = lines
+        .map(|line| String::from_utf8_lossy(line.as_bytes()))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(", "))
 }
 
 /// What encrypts the connections. With a server that supports it, the keys are
@@ -351,10 +403,15 @@ fn read_file(url: Url, kind: Kind) -> Result<Response, Error> {
     let Ok(path) = url.to_file_path() else {
         return refuse("this is not the address of a file");
     };
-    let file = fs::File::open(&path)?;
+    // Opening a pipe or a device can already take forever.
+    let metadata = fs::metadata(&path)?;
+    if !metadata.is_file() {
+        return refuse("this is not a file");
+    }
     // Growing step by step would take up to three times the memory for a moment.
-    let length = file.metadata()?.len().min(kind.max_size());
+    let length = metadata.len().min(kind.max_size());
     let mut body = Vec::with_capacity(length as usize + 1);
+    let file = fs::File::open(&path)?;
     file.take(kind.max_size() + 1).read_to_end(&mut body)?;
     if body.len() as u64 > kind.max_size() {
         return refuse("the file is too large");
@@ -396,6 +453,20 @@ fn decode_data_url(url: Url) -> Result<Response, Error> {
         charset,
         body,
     })
+}
+
+/// Makes a redirect usable that contains other characters than ASCII, in any
+/// encoding.
+fn percent_encode(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte.is_ascii() {
+            encoded.push(byte.into());
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 fn percent_decode(text: &str) -> Vec<u8> {
@@ -468,35 +539,18 @@ impl Addresses {
         known.retain(|_, (since, _)| since.elapsed() < ADDRESS_LIFETIME);
         known.insert(server, (Instant::now(), addresses.clone()));
     }
-
-    /// Whether the server that `url` was just loaded from is on this computer or
-    /// its network. Without having connected to it, as after using the cache,
-    /// only the name can tell.
-    fn is_local(&self, url: &Url) -> bool {
-        match url.host() {
-            Some(Host::Ipv4(address)) => !is_public(address.into()),
-            Some(Host::Ipv6(address)) => !is_public(address.into()),
-            Some(Host::Domain(name)) => {
-                let port = url.port_or_known_default().unwrap_or_default();
-                let addresses = self.get(&format!("{name}:{port}"));
-                addresses.map_or_else(
-                    || name == "localhost" || name.ends_with(".local") || !name.contains('.'),
-                    |all| all.iter().any(|one| !is_public(one.ip())),
-                )
-            }
-            None => false,
-        }
-    }
 }
 
 #[derive(Debug)]
-struct CachingResolver {
+struct CachingResolver<R> {
     addresses: Addresses,
-    public_only: bool,
-    system: DefaultResolver,
+    /// Whether to only give addresses of this computer and its network, or only
+    /// others.
+    is_local: bool,
+    system: R,
 }
 
-impl Resolver for CachingResolver {
+impl<R: Resolver> Resolver for CachingResolver<R> {
     fn resolve(
         &self,
         uri: &Uri,
@@ -509,26 +563,33 @@ impl Resolver for CachingResolver {
             443
         };
         let port = uri.port_u16().unwrap_or(default_port);
-        let server = format!("{}:{port}", uri.host().unwrap_or_default());
-        let addresses = match self.addresses.get(&server) {
-            Some(addresses) => addresses,
+        let host = uri.host().unwrap_or_default();
+        let server = format!("{host}:{port}");
+        let all = match self.addresses.get(&server) {
+            Some(all) => all,
             None => {
-                let addresses = self.system.resolve(uri, config, timeout)?;
-                self.addresses.insert(server, &addresses);
-                addresses
+                let all = self.system.resolve(uri, config, timeout)?;
+                self.addresses.insert(server, &all);
+                all
             }
         };
-        if !self.public_only {
-            return Ok(addresses);
+        let mut addresses = self.empty();
+        for address in all
+            .iter()
+            .filter(|one| is_public(one.ip()) != self.is_local)
+        {
+            addresses.push(*address);
         }
-        let mut public = self.empty();
-        for address in addresses.iter().filter(|address| is_public(address.ip())) {
-            public.push(*address);
-        }
-        if public.is_empty() {
+        // Computers nearby can also be on the internet, but no website can have
+        // their names.
+        let is_nearby = host == "localhost"
+            || !host.contains('.')
+            || LOCAL_NAMES.iter().any(|end| host.ends_with(end));
+        let is_elsewhere = is_nearby && !self.is_local && addresses.len() < all.len();
+        if addresses.is_empty() || is_elsewhere {
             return Err(ureq::Error::HostNotFound);
         }
-        Ok(public)
+        Ok(addresses)
     }
 }
 
@@ -564,6 +625,7 @@ fn is_public_v6(address: Ipv6Addr) -> bool {
         // Ways to write IPv4 addresses.
         [0, 0, 0, 0, 0, 0xFFFF, high, low] => embedded(high, low),
         [0x64, 0xFF9B, 0, 0, 0, 0, high, low] => embedded(high, low),
+        [0x64, 0xFF9B, 1, _, _, _, high, low] => embedded(high, low),
         [0x2002, high, low, ..] => embedded(high, low),
         // Everything given out so far starts with 001 in binary.
         [first, second, ..] => first >> 13 == 1 && !(first == 0x2001 && second == 0xDB8),
@@ -572,7 +634,204 @@ fn is_public_v6(address: Ipv6Addr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::thread;
+
+    use ureq::unversioned::transport::{ConnectionDetails, Connector, Transport};
+
     use super::*;
+    use crate::cache::tests::Folder;
+
+    /// An address on the internet where nothing answers.
+    const NOBODY: &str = "9.9.9.9";
+
+    /// Leads all other addresses on the internet to one server in the test.
+    #[derive(Clone, Debug)]
+    struct Internet {
+        names: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
+        server: SocketAddr,
+    }
+
+    impl Resolver for Internet {
+        fn resolve(
+            &self,
+            uri: &Uri,
+            _: &Config,
+            _: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let host = uri.host().unwrap();
+            let names = self.names.lock().unwrap();
+            let addresses = names.get(host).cloned();
+            let mut found = self.empty();
+            for address in addresses.unwrap_or_else(|| vec![host.parse().unwrap()]) {
+                found.push(SocketAddr::new(address, uri.port_u16().unwrap()));
+            }
+            Ok(found)
+        }
+    }
+
+    impl Connector for Internet {
+        type Out = Box<dyn Transport>;
+
+        fn connect(
+            &self,
+            details: &ConnectionDetails,
+            chained: Option<()>,
+        ) -> Result<Option<Self::Out>, ureq::Error> {
+            let mut addrs = self.empty();
+            let nobody: IpAddr = NOBODY.parse().unwrap();
+            for &address in details.addrs.iter().filter(|one| one.ip() != nobody) {
+                addrs.push(if is_public(address.ip()) {
+                    self.server
+                } else {
+                    address
+                });
+            }
+            if addrs.is_empty() {
+                return Err(io::Error::from(io::ErrorKind::ConnectionRefused).into());
+            }
+            let details = ConnectionDetails {
+                uri: details.uri,
+                addrs,
+                config: details.config,
+                request_level: details.request_level,
+                resolver: details.resolver,
+                now: details.now,
+                timeout: details.timeout,
+                current_time: details.current_time.clone(),
+                run_connector: details.run_connector.clone(),
+                register_shutdown: details.register_shutdown.clone(),
+            };
+            DefaultConnector::new().connect(&details, chained)
+        }
+    }
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    /// Starts a server that keeps connections open and remembers the paths that
+    /// were asked for. `answer` gets the path and the whole request.
+    fn serve(answer: fn(&str, &str) -> String) -> (SocketAddr, Log) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let log = Log::default();
+        let paths = log.clone();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let paths = paths.clone();
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request = String::new();
+                    while reader.read_line(&mut request).unwrap_or(0) > 0 {
+                        if request.ends_with("\r\n\r\n") {
+                            let path = request.split(' ').nth(1).unwrap();
+                            paths.lock().unwrap().push(path.to_owned());
+                            let answer = answer(path, &request);
+                            stream.write_all(answer.as_bytes()).unwrap();
+                            request.clear();
+                        }
+                    }
+                });
+            }
+        });
+        (address, log)
+    }
+
+    fn answer(headers: &str, body: &str) -> String {
+        let length = body.len();
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n{headers}\r\n{body}")
+    }
+
+    fn redirect(target: &str) -> String {
+        format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n")
+    }
+
+    /// A website, a server in the local network, and somebody who uses both.
+    struct World {
+        internet: Internet,
+        local: SocketAddr,
+        local_paths: Log,
+        addresses: Addresses,
+        client: Client,
+    }
+
+    impl World {
+        fn new(cache: Option<Cache>) -> Self {
+            let (server, _) = serve(|path, _| match path.split_once('?') {
+                Some(("/to", target)) => redirect(target),
+                Some(("/slow", _)) => {
+                    thread::sleep(Duration::from_millis(200));
+                    redirect("/slow?")
+                }
+                _ => answer("ETag: *\r\n", "web"),
+            });
+            let (local, local_paths) = serve(|path, request| match path.split_once('?') {
+                Some(("/to", target)) => redirect(target),
+                // Servers say that nothing changed if the question allows it,
+                // and broken ones always do.
+                _ if path == "/unchanged"
+                    || request.to_ascii_lowercase().contains("if-none-match: *") =>
+                {
+                    "HTTP/1.1 304 Not Modified\r\n\r\n".into()
+                }
+                _ => answer("Cache-Control: max-age=60\r\nETag: x\r\n", "local"),
+            });
+            let names = Arc::default();
+            let internet = Internet { names, server };
+            let addresses = Addresses::default();
+            Self {
+                client: client(&internet, &addresses, cache),
+                internet,
+                local,
+                local_paths,
+                addresses,
+            }
+        }
+
+        /// Changes where `name` leads, and lets the old addresses expire.
+        fn name(&self, name: &str, addresses: &[&str]) {
+            let addresses = addresses.iter().map(|one| one.parse().unwrap()).collect();
+            let mut names = self.internet.names.lock().unwrap();
+            names.insert(name.to_owned(), addresses);
+            self.addresses.0.lock().unwrap().clear();
+        }
+
+        /// With the port of the local server, which is the same for a website.
+        fn url(&self, host: &str, path: &str) -> Url {
+            url(&format!("http://{host}:{}{path}", self.local.port()))
+        }
+
+        fn open(&self, host: &str, path: &str) -> Result<Response, Error> {
+            let url = self.url(host, path);
+            self.client.fetch(&url, Kind::Document, None, false)
+        }
+
+        /// Loads an image for `page`.
+        fn image(&self, page: &Response, host: &str, path: &str) -> Result<Response, Error> {
+            let page = Origin {
+                url: page.url.clone(),
+                is_local: page.is_local,
+            };
+            let url = self.url(host, path);
+            self.client.fetch(&url, Kind::Image, Some(&page), false)
+        }
+    }
+
+    fn client(internet: &Internet, addresses: &Addresses, cache: Option<Cache>) -> Client {
+        let agent = |is_local| {
+            let resolver = CachingResolver {
+                addresses: addresses.clone(),
+                is_local,
+                system: internet.clone(),
+            };
+            Agent::with_parts(config("test"), internet.clone(), resolver)
+        };
+        Client {
+            public: agent(false),
+            local: agent(true),
+            cache,
+        }
+    }
 
     fn url(text: &str) -> Url {
         Url::parse(text).unwrap()
@@ -618,6 +877,160 @@ mod tests {
     }
 
     #[test]
+    fn websites_with_a_private_address_are_still_websites() {
+        for addresses in [["1.1.1.1", "127.0.0.1"], ["127.0.0.1", "1.1.1.1"]] {
+            let world = World::new(None);
+            world.name("site.test", &addresses);
+            world.name("router.test", &["127.0.0.1"]);
+            let page = world.open("site.test", "/").unwrap();
+            assert_eq!(page.body, b"web");
+            assert!(!page.is_local);
+            assert!(world.image(&page, "router.test", "/").is_err());
+            assert!(world.image(&page, "127.0.0.1", "/").is_err());
+            let image = world.image(&page, "site.test", "/").unwrap();
+            assert_eq!(image.body, b"web");
+            for target in ["router.test", "127.0.0.1"] {
+                let path = format!("/to?{}", world.url(target, "/"));
+                assert!(world.open("site.test", &path).is_err());
+                assert!(world.image(&page, "site.test", &path).is_err());
+            }
+            assert!(world.local_paths.lock().unwrap().is_empty());
+
+            // Not even with the help of a local page.
+            let page = world.open("router.test", "/").unwrap();
+            assert!(page.is_local);
+            let path = format!("/to?{}", world.url("127.0.0.1", "/secret"));
+            assert!(world.image(&page, "router.test", &path).is_ok());
+            let path = format!("/to?{}", world.url("site.test", &path));
+            assert!(world.image(&page, "router.test", &path).is_err());
+        }
+    }
+
+    #[test]
+    fn websites_cannot_move_into_the_local_network() {
+        let world = World::new(None);
+        world.name("site.test", &["1.1.1.1"]);
+        let page = world.open("site.test", "/").unwrap();
+        world.name("site.test", &["127.0.0.1"]);
+        assert!(world.image(&page, "site.test", "/").is_err());
+        assert!(world.local_paths.lock().unwrap().is_empty());
+
+        // The connection to the website is still open, but what comes from there
+        // must not count as local.
+        let page = world.open("site.test", "/").unwrap();
+        assert_eq!((&*page.body, page.is_local), (&b"local"[..], true));
+        world.name("site.test", &["1.1.1.1"]);
+        let page = world.open("site.test", "/").unwrap();
+        assert_eq!((&*page.body, page.is_local), (&b"web"[..], false));
+    }
+
+    #[test]
+    fn websites_cannot_use_the_cache_to_look_local() {
+        let folder = Folder::new("look-local");
+        let world = World::new(Cache::open(folder.0.clone(), 1 << 20).ok());
+        world.name("site.test", &["1.1.1.1"]);
+        world.open("site.test", "/").unwrap();
+        world.open("site.test", "/unchanged").unwrap();
+        // Now a local server is asked whether the page of the website changed.
+        world.name("site.test", &["127.0.0.1"]);
+        let page = world.open("site.test", "/").unwrap();
+        assert_eq!((&*page.body, page.is_local), (&b"local"[..], true));
+        assert!(world.open("site.test", "/unchanged").is_err());
+    }
+
+    #[test]
+    fn websites_cannot_see_what_the_cache_has_from_local_servers() {
+        let folder = Folder::new("see-local");
+        let world = World::new(Cache::open(folder.0.clone(), 1 << 20).ok());
+        world.name("site.test", &["127.0.0.1"]);
+        let page = world.open("site.test", "/").unwrap();
+        let image = world.image(&page, "site.test", "/image").unwrap();
+        assert_eq!(image.body, b"local");
+        world.name("site.test", &["1.1.1.1"]);
+        let page = world.open("site.test", "/").unwrap();
+        let image = world.image(&page, "site.test", "/image").unwrap();
+        assert_eq!(image.body, b"web");
+
+        // A website cannot send the user to a local page either.
+        world.name("router.test", &["127.0.0.1"]);
+        world.open("router.test", "/").unwrap();
+        let path = format!("/to?{}", world.url("router.test", "/"));
+        assert!(world.open("site.test", &path).is_err());
+    }
+
+    #[test]
+    fn pages_in_the_local_network_keep_working() {
+        let folder = Folder::new("keep-working");
+        let cache = || Cache::open(folder.0.clone(), 1 << 20).ok();
+        let mut world = World::new(cache());
+        world.name("wiki.corp.test", &["127.0.0.1"]);
+        world.name("images.corp.test", &["127.0.0.1"]);
+        for start in 0..2 {
+            let page = world.open("wiki.corp.test", "/").unwrap();
+            assert!(page.is_local, "{start}");
+            let path = format!("/{start}");
+            assert!(world.image(&page, "images.corp.test", &path).is_ok());
+            assert!(world.image(&page, "127.0.0.1", &path).is_ok());
+            // After a start, only the cache is left.
+            world.addresses = Addresses::default();
+            world.client = client(&world.internet, &world.addresses, cache());
+        }
+        // The page itself is asked for again, because the cache cannot know
+        // whether this is still the same network.
+        let paths = world.local_paths.lock().unwrap();
+        assert_eq!(paths.iter().filter(|path| *path == "/").count(), 2);
+    }
+
+    #[test]
+    fn computers_nearby_may_also_be_on_the_internet() {
+        let world = World::new(None);
+        for name in ["nas", "nas.local", "nas.lan", "nas.home.arpa"] {
+            // The server may only listen on the private address.
+            world.name(name, &["1.1.1.1", "127.0.0.1"]);
+            let page = world.open(name, "/").unwrap();
+            assert_eq!((&*page.body, page.is_local), (&b"local"[..], true));
+            world.name("site.test", &["1.1.1.1"]);
+            let page = world.open("site.test", "/").unwrap();
+            assert!(world.image(&page, name, "/").is_err());
+        }
+    }
+
+    #[test]
+    fn local_servers_may_not_listen_on_all_their_addresses() {
+        let world = World::new(None);
+        world.name("nas.example.test", &[NOBODY, "127.0.0.1"]);
+        let page = world.open("nas.example.test", "/").unwrap();
+        assert_eq!((&*page.body, page.is_local), (&b"local"[..], true));
+        assert!(world.image(&page, "nas.example.test", "/").is_ok());
+
+        // This is not a way in for websites.
+        world.local_paths.lock().unwrap().clear();
+        world.name("site.test", &["1.1.1.1"]);
+        let page = world.open("site.test", "/").unwrap();
+        assert!(world.image(&page, "nas.example.test", "/").is_err());
+        let path = format!("/to?{}", world.url("nas.example.test", "/"));
+        assert!(world.open("site.test", &path).is_err());
+        assert!(world.local_paths.lock().unwrap().is_empty());
+
+        world.name("gone.test", &[NOBODY]);
+        let error = world.open("gone.test", "/").unwrap_err().to_string();
+        assert!(error.contains("refused"), "{error}");
+    }
+
+    #[test]
+    fn redirects_share_one_time_limit() {
+        let world = World::new(None);
+        world.name("site.test", &["1.1.1.1"]);
+        let url = world.url("site.test", "/slow?");
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let result = world
+            .client
+            .fetch_web(url, Kind::Stylesheet, None, false, deadline);
+        let error = result.unwrap_err().to_string();
+        assert_eq!(error, "the server takes too long to answer");
+    }
+
+    #[test]
     fn addresses_lose_passwords_and_fragments() {
         let cleaned = permitted(url("https://a:b@c.test/d#e"), Kind::Document, None);
         assert_eq!(cleaned.unwrap().as_str(), "https://c.test/d");
@@ -625,7 +1038,14 @@ mod tests {
 
     #[test]
     fn knows_which_addresses_are_on_the_internet() {
-        for address in ["1.1.1.1", "192.0.1.1", "2606:4700::1111", "::ffff:1.1.1.1"] {
+        for address in [
+            "1.1.1.1",
+            "192.0.1.1",
+            "2606:4700::1111",
+            "::ffff:1.1.1.1",
+            "64:ff9b::1.1.1.1",
+            "64:ff9b:1::1.1.1.1",
+        ] {
             assert!(is_public(address.parse().unwrap()), "{address}");
         }
         for address in [
@@ -645,6 +1065,8 @@ mod tests {
             "ff02::1",
             "::ffff:192.168.1.1",
             "64:ff9b::7f00:1",
+            "64:ff9b:1::192.168.1.1",
+            "64:ff9b:1:c0a8:1:100::",
             "2002:7f00:1::",
         ] {
             assert!(!is_public(address.parse().unwrap()), "{address}");
