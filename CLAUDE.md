@@ -18,8 +18,9 @@ Semuanya berjalan di GitHub Actions lewat `.github/workflows/ci.yml`:
 
 - Setiap push ke `main` dan setiap PR: `cargo fmt --check`, `cargo clippy`, dan
   `cargo test` di Windows, Linux, dan macOS.
-- Setiap push ke `main` yang lolos tes otomatis dibuatkan binary tiga platform,
-  tag, dan GitHub Release. Jangan membuat tag secara manual.
+- Setiap push ke `main` yang lolos tes otomatis dibuatkan binary untuk Windows,
+  Linux, Mac Apple silicon, dan Mac Intel, lalu tag dan GitHub Release. Jangan
+  membuat tag secara manual.
 - Nomor patch naik sendiri dari tag terakhir (`.github/next-version.sh`), tanpa
   commit balik ke `main`. Jadi `version` di `Cargo.toml` tidak ikut naik; binary
   rilis mendapat versinya lewat `BATBUT_VERSION` saat build.

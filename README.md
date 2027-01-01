@@ -30,9 +30,9 @@ curl -fsSL https://batbut.github.io/install.sh | sh
 
 Perintah yang sama juga untuk memperbarui. Tidak perlu hak administrator: satu
 berkas ditaruh di `%LOCALAPPDATA%\Programs\batbut` atau `~/.local/bin`, dan hapus
-berkas itu untuk mencopotnya. Tersedia untuk Windows 64-bit, Mac dengan Apple
-silicon, dan Linux x86-64 dengan glibc 2.34 ke atas (misalnya Ubuntu 22.04 dan
-Debian 12).
+berkas itu untuk mencopotnya. Tersedia untuk Windows 64-bit, Mac (Apple
+silicon dan Intel), dan Linux x86-64 dengan glibc 2.34 ke atas (misalnya Ubuntu
+22.04 dan Debian 12).
 
 ## Mencoba
 
