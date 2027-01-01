@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use html5ever::{LocalName, local_name, ns};
 use url::Url;
@@ -22,13 +23,17 @@ use crate::text;
 
 /// Pages have a handful of stylesheets. This is for those that try to keep us busy.
 const MAX_STYLESHEETS: usize = 64;
+/// For the text of all of them together, in bytes.
+const MAX_STYLESHEET_TEXT: usize = 8 << 20;
+/// How long to wait for all of them together. Enough for a slow connection.
+const MAX_STYLESHEET_TIME: Duration = Duration::from_secs(20);
 /// For all images in memory together. A 4K screen has half as many.
 const MAX_IMAGE_PIXELS: u64 = 16_000_000;
 /// How far outside the window images are loaded and kept, in window heights.
 const LOAD_DISTANCE: f32 = 1.0;
 const KEEP_DISTANCE: f32 = 2.0;
-/// Plain text is split into nodes of about this size, because layout stops
-/// between nodes.
+/// Plain text is split into nodes of this size, or up to twice that to end with
+/// a line, because layout stops between nodes.
 const TEXT_PIECE: usize = 4096;
 
 pub struct Page {
@@ -45,8 +50,12 @@ pub struct Page {
     /// Stylesheets from other files, by the `<link>` they are for.
     sheets: HashMap<NodeId, String>,
     missing_sheets: usize,
+    /// When to go on without those that are still missing.
+    sheets_deadline: Instant,
     /// Images that are being loaded.
     pending: HashSet<NodeId>,
+    /// How many pixels came in since [`Self::update_images`] last made room.
+    new_pixels: u64,
     /// What each image was last loaded for. Without this, a server that sends
     /// another image each time could keep us loading.
     loaded_for: HashMap<NodeId, [Option<u32>; 6]>,
@@ -77,7 +86,9 @@ impl Page {
             images: Images::default(),
             sheets: HashMap::new(),
             missing_sheets: 0,
+            sheets_deadline: Instant::now(),
             pending: HashSet::new(),
+            new_pixels: 0,
             loaded_for: HashMap::new(),
         }
     }
@@ -94,23 +105,27 @@ impl Page {
     /// Where the page is from and what it is called. The server comes first, so
     /// that a page cannot pretend to be from another one.
     pub fn title(&self) -> String {
-        let server = match self.url.host_str() {
-            Some(host) if self.url.scheme() == "https" => host.to_owned(),
-            Some(host) => format!("{}://{host}", self.url.scheme()),
-            None => String::new(),
+        let scheme = self.url.scheme();
+        let source = match self.url.host_str() {
+            Some(host) if scheme == "https" => host.to_owned(),
+            Some(host) => format!("{scheme}://{host}"),
+            // Nothing that could also be the name of a server.
+            None => {
+                let path = self.url.to_file_path().unwrap_or_default();
+                let name = path.file_name().unwrap_or_default();
+                format!("{scheme}: {}", name.display())
+            }
+        };
+        let title = match self.dom.title() {
+            Some(title) => format!("{source} — {title}"),
+            None => source,
         };
         // These can change the order that the rest is shown in.
         let is_visible = |c: &char| {
-            !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
                 && !c.is_control()
         };
-        let title = self.dom.title();
-        match title.map(|title| title.chars().filter(is_visible).collect::<String>()) {
-            Some(title) if server.is_empty() => title,
-            Some(title) => format!("{server} — {title}"),
-            None if server.is_empty() => "batbut".into(),
-            None => server,
-        }
+        title.chars().filter(is_visible).collect()
     }
 
     pub fn handle(&mut self, event: Event, fonts: &Fonts) -> Change {
@@ -120,19 +135,29 @@ impl Page {
                 self.load_stylesheets();
                 self.finish_styles(fonts)
             }
+            // The page is already shown without it.
+            Event::Stylesheet(..) if self.styles.is_some() => Change::Nothing,
             Event::Stylesheet(node, css) => {
+                let total: usize = self.sheets.values().map(String::len).sum();
+                let css = css.filter(|css| total + css.len() <= MAX_STYLESHEET_TEXT);
                 self.sheets.extend(css.map(|css| (node, css)));
                 self.missing_sheets = self.missing_sheets.saturating_sub(1);
                 self.finish_styles(fonts)
             }
-            Event::Image(nodes, decoded) => {
-                let decoded = decoded.map(|Decoded { size, bitmap }| (size, Arc::new(bitmap)));
+            Event::Image(nodes, decoded, _) => {
+                let decoded = decoded.map(|Decoded { size, bitmap }| {
+                    self.new_pixels += bitmap.pixels.len() as u64;
+                    // Nothing makes room while the window is minimized. What does
+                    // not fit is loaded again when it is needed.
+                    let fits = self.new_pixels <= MAX_IMAGE_PIXELS;
+                    (size, fits.then(|| Arc::new(bitmap)))
+                });
                 for &node in &nodes {
                     self.pending.remove(&node);
                     let image = match &decoded {
                         Some((size, bitmap)) => Image::Loaded {
                             size: *size,
-                            bitmap: Some(bitmap.clone()),
+                            bitmap: bitmap.clone(),
                         },
                         None => Image::Failed,
                     };
@@ -155,17 +180,21 @@ impl Page {
             }
             Err(error) => error_page(&self.url, &error.to_string()),
         };
-        let base = find(&self.dom, |element| {
-            element.name.local == local_name!("base")
-        })
-        .and_then(|element| self.url.join(element.attribute(&local_name!("href"))?).ok());
+        let base = self.dom.page_nodes().find_map(|node| {
+            let NodeData::Element(element) = &self.dom.node(node).data else {
+                return None;
+            };
+            let is_base = element.name.ns == ns!(html) && element.name.local == local_name!("base");
+            element.attribute(&local_name!("href")).filter(|_| is_base)
+        });
+        let base = base.and_then(|address| self.url.join(address).ok());
         self.base = base.unwrap_or_else(|| self.url.clone());
     }
 
     fn load_stylesheets(&mut self) {
         let Some(origin) = &self.origin else { return };
-        let mut next = Some(Dom::DOCUMENT);
-        while let Some(node) = next {
+        self.sheets_deadline = Instant::now() + MAX_STYLESHEET_TIME;
+        for node in self.dom.page_nodes() {
             if let NodeData::Element(element) = &self.dom.node(node).data
                 && let Some(address) = stylesheet(element)
                 && let Ok(url) = self.base.join(address)
@@ -178,16 +207,18 @@ impl Page {
                     page: origin.clone(),
                 });
             }
-            next = self.dom.next(node, true);
         }
     }
 
     /// Waits for all stylesheets, because showing the page without them first
-    /// would mean doing everything twice.
+    /// would mean doing everything twice. But not forever: the first one that
+    /// arrives or fails after the deadline is the last one.
     fn finish_styles(&mut self, fonts: &Fonts) -> Change {
-        if self.missing_sheets > 0 {
+        if self.missing_sheets > 0 && Instant::now() < self.sheets_deadline {
             return Change::Nothing;
         }
+        self.missing_sheets = 0;
+        self.loader.drop_stylesheets();
         // The text is not needed anymore after this.
         let sheets = std::mem::take(&mut self.sheets);
         self.styles = Some(Styles::new(&self.dom, &sheets, fonts));
@@ -211,6 +242,7 @@ impl Page {
             .collect();
         images.sort_by(|(a, _), (b, _)| a.total_cmp(b));
 
+        self.new_pixels = 0;
         let mut budget = MAX_IMAGE_PIXELS;
         let mut kept = HashSet::new();
         let mut missing = Vec::new();
@@ -274,7 +306,8 @@ impl Page {
             self.loaded_for.insert(image.node, image.sizing.bits());
             let address = images::source(&self.dom, image.node).unwrap_or_default();
             let Ok(url) = self.base.join(address) else {
-                self.loader.deliver(Event::Image(vec![image.node], None));
+                self.loader
+                    .deliver(Event::Image(vec![image.node], None, None));
                 continue;
             };
             let key = (url.clone(), image.sizing.bits());
@@ -348,9 +381,10 @@ fn text_page(response: &Response) -> Dom {
     let mut rest = &*String::from_utf8_lossy(&text);
     while !rest.is_empty() {
         let start = rest.floor_char_boundary(TEXT_PIECE);
-        let end = rest[start..]
+        let most = rest.floor_char_boundary(2 * TEXT_PIECE);
+        let end = rest[start..most]
             .find('\n')
-            .map_or(rest.len(), |end| start + end + 1);
+            .map_or(most, |end| start + end + 1);
         let piece = dom.create(NodeData::Text(rest[..end].into()));
         dom.append(pre, piece);
         rest = &rest[end..];
@@ -373,20 +407,6 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// The first element that fits.
-fn find(dom: &Dom, fits: impl Fn(&Element) -> bool) -> Option<&Element> {
-    let mut next = Some(Dom::DOCUMENT);
-    while let Some(node) = next {
-        if let NodeData::Element(element) = &dom.node(node).data
-            && fits(element)
-        {
-            return Some(element);
-        }
-        next = dom.next(node, true);
-    }
-    None
-}
-
 /// The address of the stylesheet that `element` links to, if it is used.
 fn stylesheet(element: &Element) -> Option<&str> {
     let is_link = element.name.ns == ns!(html) && element.name.local == local_name!("link");
@@ -404,4 +424,96 @@ fn stylesheet(element: &Element) -> Option<&str> {
     element
         .attribute(&local_name!("href"))
         .filter(|href| is_used && !href.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::css::Display;
+    use crate::images::Bitmap;
+    use crate::net::Client;
+    use cosmic_text::fontdb;
+
+    fn page(html: &str) -> (Page, Fonts) {
+        let url = Url::parse("data:text/html,").unwrap();
+        let loader = Loader::new(Client::new("test", None), |_| {});
+        let mut page = Page::open(url, loader);
+        page.dom = parse_html(html.as_bytes());
+        (page, Fonts::new("en-US".into(), fontdb::Database::new()))
+    }
+
+    #[test]
+    fn stylesheets_share_one_limit() {
+        let (mut page, fonts) = page("");
+        // One more than arrive, so that they are all kept.
+        page.missing_sheets = 6;
+        page.sheets_deadline = Instant::now() + MAX_STYLESHEET_TIME;
+        for _ in 0..5 {
+            let node = page.dom.create(NodeData::Comment);
+            let css = Some(" ".repeat(4 << 20));
+            page.handle(Event::Stylesheet(node, css), &fonts);
+        }
+        let total: usize = page.sheets.values().map(String::len).sum();
+        assert_eq!(total, MAX_STYLESHEET_TEXT);
+    }
+
+    #[test]
+    fn images_do_not_pile_up_while_nothing_is_drawn() {
+        let (mut page, fonts) = page("");
+        page.finish_styles(&fonts);
+        let load = |page: &mut Page| {
+            let node = page.dom.create(NodeData::Comment);
+            let bitmap = Bitmap {
+                width: 3000,
+                height: 2000,
+                pixels: vec![0; 6_000_000].into(),
+                opaque: true,
+            };
+            let size = (3000, 2000);
+            let image = Event::Image(vec![node], Some(Decoded { size, bitmap }), None);
+            page.handle(image, &fonts);
+            assert_eq!(page.images.size(node), Some(size));
+            let image = page.images.get(node);
+            matches!(image, Some(Image::Loaded { bitmap, .. }) if bitmap.is_some())
+        };
+        // As in a window that is minimized.
+        let kept = [(); 4].map(|()| load(&mut page));
+        assert_eq!(kept, [true, true, false, false]);
+        // Drawing makes room again.
+        let layout = Layout::new(page.content().unwrap(), 800, 1.0);
+        page.update_images(&layout, 0.0, 600.0);
+        assert!(load(&mut page));
+    }
+
+    #[test]
+    fn late_stylesheets_do_not_hold_up_the_page() {
+        let (mut page, fonts) = page("<link><link><link><p>x");
+        let links: Vec<NodeId> = page
+            .dom
+            .page_nodes()
+            .filter(|&node| {
+                matches!(&page.dom.node(node).data, NodeData::Element(element)
+                    if element.name.local == local_name!("link"))
+            })
+            .collect();
+        let sheet = |index: usize, css: &str| Event::Stylesheet(links[index], Some(css.into()));
+        let display = |page: &Page| {
+            let paragraph = page.dom.page_nodes().last().unwrap();
+            let paragraph = page.dom.node(paragraph).parent.unwrap();
+            page.styles.as_ref().unwrap().get(paragraph).display
+        };
+
+        page.missing_sheets = 3;
+        page.sheets_deadline = Instant::now() + MAX_STYLESHEET_TIME;
+        let css = "p { display: inline }";
+        assert_eq!(page.handle(sheet(0, css), &fonts), Change::Nothing);
+        assert!(page.content().is_none());
+        page.sheets_deadline = Instant::now();
+        assert_eq!(page.handle(sheet(1, ""), &fonts), Change::Content);
+        assert_eq!(display(&page), Display::Inline);
+        // The last one is too late to change anything.
+        let css = "p { display: list-item }";
+        assert_eq!(page.handle(sheet(2, css), &fonts), Change::Nothing);
+        assert_eq!(display(&page), Display::Inline);
+    }
 }

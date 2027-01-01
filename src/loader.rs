@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use url::Url;
@@ -18,6 +18,9 @@ use crate::text;
 /// Enough to hide that most of the time goes into waiting for servers.
 const MAX_THREADS: usize = 6;
 const STACK_SIZE: usize = 1 << 20;
+/// How many pixels of images can wait for the page. It may be busy, and a small
+/// file can have millions.
+const MAX_WAITING_PIXELS: usize = 16_000_000;
 
 /// Something to load.
 pub enum Job {
@@ -43,7 +46,7 @@ pub enum Job {
 pub enum Event {
     Document(Result<Response, Error>),
     Stylesheet(NodeId, Option<String>),
-    Image(Vec<NodeId>, Option<Decoded>),
+    Image(Vec<NodeId>, Option<Decoded>, Option<Claim>),
 }
 
 impl Job {
@@ -52,8 +55,55 @@ impl Job {
         match self {
             Self::Document(_) => Event::Document(Err(Error::unexpected())),
             Self::Stylesheet { node, .. } => Event::Stylesheet(*node, None),
-            Self::Image { nodes, .. } => Event::Image(nodes.clone(), None),
+            Self::Image { nodes, .. } => Event::Image(nodes.clone(), None, None),
         }
+    }
+}
+
+/// Part of [`MAX_WAITING_PIXELS`], for as long as this exists.
+pub struct Claim {
+    waiting: Arc<Waiting>,
+    pixels: usize,
+}
+
+#[derive(Default)]
+struct Waiting {
+    pixels: Mutex<usize>,
+    has_changed: Condvar,
+}
+
+impl Claim {
+    /// Waits until there is room for `pixels`.
+    fn new(waiting: Arc<Waiting>, pixels: usize) -> Self {
+        let is_full = |waiting: &mut usize| *waiting + pixels > MAX_WAITING_PIXELS;
+        let mut total = waiting
+            .has_changed
+            .wait_while(waiting.pixels(), is_full)
+            .unwrap_or_else(PoisonError::into_inner);
+        *total += pixels;
+        drop(total);
+        Self { waiting, pixels }
+    }
+
+    /// Changes it to what is really needed.
+    fn resize(&mut self, pixels: usize) {
+        let mut total = self.waiting.pixels();
+        *total = *total - self.pixels + pixels;
+        drop(total);
+        self.pixels = pixels;
+        self.waiting.has_changed.notify_all();
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.resize(0);
+    }
+}
+
+impl Waiting {
+    fn pixels(&self) -> MutexGuard<'_, usize> {
+        self.pixels.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -63,6 +113,7 @@ pub struct Loader(Arc<Shared>);
 struct Shared {
     client: Client,
     queue: Mutex<Queue>,
+    waiting: Arc<Waiting>,
     deliver: Box<dyn Fn(Event) + Send + Sync>,
 }
 
@@ -78,6 +129,7 @@ impl Loader {
         Self(Arc::new(Shared {
             client,
             queue: Mutex::default(),
+            waiting: Arc::default(),
             deliver: Box::new(deliver),
         }))
     }
@@ -107,6 +159,14 @@ impl Loader {
             _ => true,
         });
         dropped
+    }
+
+    /// Forgets about stylesheets that are not being loaded yet.
+    pub fn drop_stylesheets(&self) {
+        let mut queue = self.0.queue();
+        queue
+            .jobs
+            .retain(|job| !matches!(job, Job::Stylesheet { .. }));
     }
 
     /// Delivers something that did not need loading.
@@ -160,10 +220,15 @@ impl Shared {
                 again,
             } => {
                 let response = self.client.fetch(&url, Kind::Image, Some(&page), again);
-                let image = response.ok().and_then(|response| {
-                    decode::decode(&response.body, |size| sizing.fit(Some(size)))
-                });
-                Event::Image(nodes, image)
+                let Ok(response) = response else {
+                    return Event::Image(nodes, None, None);
+                };
+                // How large it is going to be is only known afterwards.
+                let most = decode::MAX_BITMAP_PIXELS as usize;
+                let mut claim = Claim::new(self.waiting.clone(), most);
+                let image = decode::decode(&response.body, |size| sizing.fit(Some(size)));
+                claim.resize(image.as_ref().map_or(0, |image| image.bitmap.pixels.len()));
+                Event::Image(nodes, image, Some(claim))
             }
         }
     }
@@ -173,4 +238,80 @@ impl Shared {
 /// then be found out from how the page looks.
 fn is_css(response: &Response) -> bool {
     response.content_type == "text/css"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::Dom;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn images_wait_until_the_page_has_time_for_them() {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 3, 2);
+        encoder.set_color(png::ColorType::Grayscale);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[7; 6]).unwrap();
+        writer.finish().unwrap();
+        let data: String = png.iter().map(|byte| format!("%{byte:02x}")).collect();
+        let job = || Job::Image {
+            nodes: vec![Dom::DOCUMENT],
+            url: Url::parse(&format!("data:image/png,{data}")).unwrap(),
+            page: Origin {
+                url: Url::parse("http://example.com/").unwrap(),
+                is_local: false,
+            },
+            sizing: Sizing {
+                scale: 1.0,
+                ..Sizing::default()
+            },
+            again: false,
+        };
+
+        let (sender, events) = channel();
+        let loader = Loader::new(Client::new("test", None), move |event| {
+            let _ = sender.send(event);
+        });
+        let waiting = || *loader.0.waiting.pixels();
+        let others = Claim::new(loader.0.waiting.clone(), MAX_WAITING_PIXELS);
+        for _ in 0..2 {
+            loader.load(job());
+        }
+        assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(others);
+        let next = || events.recv_timeout(Duration::from_secs(20)).unwrap();
+        let received = [next(), next()];
+        for event in &received {
+            assert!(matches!(event, Event::Image(_, Some(_), _)));
+        }
+        // Each counts for as long as it is not handled.
+        assert_eq!(waiting(), 12);
+        drop(received);
+        assert_eq!(waiting(), 0);
+    }
+
+    #[test]
+    fn stylesheets_can_be_dropped_before_they_are_loaded() {
+        let loader = Loader::new(Client::new("test", None), |_| {});
+        let url = Url::parse("data:text/css,").unwrap();
+        let page = Origin {
+            url: url.clone(),
+            is_local: false,
+        };
+        // As if all threads were busy.
+        loader.0.queue().threads = MAX_THREADS;
+        loader.load(Job::Document(url.clone()));
+        loader.load(Job::Stylesheet {
+            node: Dom::DOCUMENT,
+            url,
+            page,
+        });
+        loader.drop_stylesheets();
+        assert!(matches!(
+            loader.0.queue().jobs.make_contiguous(),
+            [Job::Document(_)]
+        ));
+    }
 }

@@ -9,6 +9,10 @@ use std::num::NonZeroU32;
 use html5ever::tendril::StrTendril;
 use html5ever::{Attribute, LocalName, QualName, local_name, ns};
 
+/// Longer text continues in another node, because layout stops between nodes. It
+/// joins them again, so this cannot be seen.
+const MAX_TEXT: usize = 16 << 10;
+
 /// Number of a node in its [`Dom`]. Never zero, so `Option<NodeId>` is 4 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(NonZeroU32);
@@ -93,6 +97,16 @@ impl Dom {
         node.next_sibling
     }
 
+    /// The nodes of the page in document order. What is inside a `<template>` is
+    /// only there for scripts, and not part of it.
+    pub fn page_nodes(&self) -> impl Iterator<Item = NodeId> {
+        std::iter::successors(Some(Self::DOCUMENT), |&id| {
+            let is_template = matches!(&self.node(id).data, NodeData::Element(element)
+                if element.name.ns == ns!(html) && element.name.local == local_name!("template"));
+            self.next(id, !is_template)
+        })
+    }
+
     /// Adds a node that is not in the tree yet.
     pub fn create(&mut self, data: NodeData) -> NodeId {
         self.nodes.push(Node {
@@ -162,16 +176,28 @@ impl Dom {
 
     /// The text of the first `<title>`, with whitespace collapsed.
     pub fn title(&self) -> Option<String> {
-        let title = self.nodes.iter().find(|node| {
-            matches!(&node.data, NodeData::Element(element)
+        let title = self.page_nodes().find(|&node| {
+            matches!(&self.node(node).data, NodeData::Element(element)
                 if element.name.ns == ns!(html) && element.name.local == local_name!("title"))
         })?;
-        // The parser only ever puts a single text node inside <title>.
-        let NodeData::Text(text) = &self.node(title.first_child?).data else {
+        // The parser only ever puts text inside <title>, and one node is enough.
+        let NodeData::Text(text) = &self.node(self.node(title).first_child?).data else {
             return None;
         };
         let words: Vec<&str> = text.split_ascii_whitespace().collect();
         (!words.is_empty()).then(|| words.join(" "))
+    }
+
+    /// The text directly in `id`, which can be spread over several nodes.
+    pub fn text(&self, id: NodeId) -> String {
+        let children = std::iter::successors(self.node(id).first_child, |&child| {
+            self.node(child).next_sibling
+        });
+        let texts = children.filter_map(|child| match &self.node(child).data {
+            NodeData::Text(text) => Some(&**text),
+            _ => None,
+        });
+        texts.collect()
     }
 
     /// Releases memory reserved for nodes that were never added.
@@ -205,6 +231,7 @@ impl Dom {
     fn extend_text(&mut self, node: Option<NodeId>, text: StrTendril) -> Option<StrTendril> {
         if let Some(node) = node
             && let NodeData::Text(existing) = &mut self.node_mut(node).data
+            && existing.len() < MAX_TEXT
         {
             existing.push_tendril(&text);
             return None;

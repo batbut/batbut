@@ -21,11 +21,13 @@ const MAX_SIDE: u32 = u16::MAX as u32;
 /// For files that cannot be decoded row by row.
 const MAX_MEMORY: u64 = 64 << 20;
 /// Larger bitmaps are made smaller and stretched when drawn.
-const MAX_BITMAP_PIXELS: f32 = 4_000_000.0;
+pub(crate) const MAX_BITMAP_PIXELS: f32 = 4_000_000.0;
 /// In bytes, for decoding a JPEG in a smaller size, which cannot be done row by
 /// row. Each pixel takes two bytes per color, and one more in the result.
 const MAX_SCALED_JPEG: usize = 16 << 20;
 const SCALED_JPEG_MEMORY: usize = 9;
+/// What the decoder puts where a file ended early.
+const MISSING_JPEG: u8 = 128;
 /// Photos rarely have more than 15, and each takes time.
 const MAX_JPEG_SCANS: usize = 50;
 
@@ -119,14 +121,17 @@ fn jpeg(file: &[u8], target: &dyn Fn(Size) -> Size) -> Option<Decoded> {
         && width * height * SCALED_JPEG_MEMORY <= MAX_SCALED_JPEG
     {
         let mut pixels = vec![0; 3 * width * height];
-        // Fails if the file was cut off. Going row by row shows what is there.
-        if decoder.decode_scaled_into(scale, &mut pixels).is_ok() {
+        // May fail if the file was cut off, or make everything that is missing gray.
+        // Going row by row shows what is there.
+        if decoder.decode_scaled_into(scale, &mut pixels).is_ok()
+            && pixels.iter().any(|&sample| sample != MISSING_JPEG)
+        {
             let mut shrinker = Shrinker::new(size, target);
             shrinker.step = scale.denominator() as u32;
             for row in pixels.chunks_exact(3 * width) {
                 shrinker.push(row.as_chunks::<3>().0.iter().map(|p| rgb(p)));
             }
-            let bitmap = shrinker.finish();
+            let bitmap = shrinker.finish()?;
             return Some(Decoded { size, bitmap });
         }
     }
@@ -139,7 +144,7 @@ fn jpeg(file: &[u8], target: &dyn Fn(Size) -> Size) -> Option<Decoded> {
     {
         shrinker.push(row.as_chunks::<3>().0.iter().map(|p| rgb(p)));
     }
-    let bitmap = shrinker.finish();
+    let bitmap = shrinker.finish()?;
     Some(Decoded { size, bitmap })
 }
 
@@ -177,7 +182,9 @@ fn png(file: &[u8], target: &dyn Fn(Size) -> Size) -> Option<Decoded> {
     if interlaced {
         let mut pixels = vec![0; reader.output_buffer_size()?];
         // What is there of a file that was cut off is better than nothing.
-        let _ = reader.next_frame(&mut pixels);
+        if reader.next_frame(&mut pixels).is_err() && pixels.iter().all(|&sample| sample == 0) {
+            return None;
+        }
         for row in pixels.chunks_exact(samples * size.0 as usize) {
             shrinker.push(row.chunks_exact(samples).map(pixel));
         }
@@ -186,7 +193,7 @@ fn png(file: &[u8], target: &dyn Fn(Size) -> Size) -> Option<Decoded> {
             shrinker.push(row.data().chunks_exact(samples).map(pixel));
         }
     }
-    let bitmap = shrinker.finish();
+    let bitmap = shrinker.finish()?;
     Some(Decoded { size, bitmap })
 }
 
@@ -224,15 +231,15 @@ fn gif(file: &[u8], target: &dyn Fn(Size) -> Size) -> Option<Decoded> {
             .chain(std::iter::repeat([0; 4]));
         shrinker.push(pixels.take(size.0 as usize));
     }
-    let bitmap = shrinker.finish();
+    let bitmap = shrinker.finish()?;
     Some(Decoded { size, bitmap })
 }
 
 fn webp(file: &[u8], target: &dyn Fn(Size) -> Size) -> Option<Decoded> {
     // Of the two kinds of WebP, this is what the hungrier one takes.
     const MEMORY_PER_PIXEL: u64 = 7;
-    let (width, height) = webp_frame_size(file)?;
-    checked(width, height, MEMORY_PER_PIXEL)?;
+    let (width, height) = webp_frame_size(file);
+    checked(width.max(1), height.max(1), MEMORY_PER_PIXEL)?;
 
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(file)).ok()?;
     let (width, height) = decoder.dimensions();
@@ -248,33 +255,57 @@ fn webp(file: &[u8], target: &dyn Fn(Size) -> Size) -> Option<Decoded> {
             _ => rgb(p),
         }));
     }
-    let bitmap = shrinker.finish();
+    let bitmap = shrinker.finish()?;
     Some(Decoded { size, bitmap })
 }
 
-/// The size of the first frame. The decoder only compares it with the size of
-/// the whole picture after it has allocated memory for it.
-fn webp_frame_size(file: &[u8]) -> Option<Size> {
-    let mut rest = file.get(12..)?;
-    loop {
-        let (header, data) = rest.split_at_checked(8)?;
-        let length = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
-        let sides = |bytes: &[u8]| Some(u32::from_le_bytes(bytes.try_into().ok()?));
-        match &header[..4] {
-            b"VP8 " => {
-                // 3 bytes of flags, 3 of signature, then 14 bits for each side.
-                let sides = sides(data.get(6..10)?)?;
-                return Some((sides & 0x3FFF, (sides >> 16) & 0x3FFF));
-            }
-            b"VP8L" => {
-                let sides = sides(data.get(1..5)?)?;
-                return Some(((sides & 0x3FFF) + 1, ((sides >> 14) & 0x3FFF) + 1));
-            }
-            // A frame of an animation has its own list of chunks.
-            b"ANMF" => rest = data.get(16..)?,
-            _ => rest = data.get(length + length % 2..)?,
+/// The largest sides of any lossy frame, zero if there is none. The decoder
+/// allocates memory for one before it compares it with the size of the whole
+/// picture, and the rest of the file decides which one that is.
+fn webp_frame_size(file: &[u8]) -> Size {
+    let mut largest = (0, 0);
+    let mut look_at = |data: &[u8]| {
+        // 3 bytes of flags, 3 of signature, then 14 bits for each side. The
+        // decoder does not always look at the name, so that is no help here.
+        if let Some(&[0x9D, 0x01, 0x2A, a, b, c, d]) = data.get(3..10) {
+            largest.0 = largest
+                .0
+                .max(u32::from(u16::from_le_bytes([a, b]) & 0x3FFF));
+            largest.1 = largest
+                .1
+                .max(u32::from(u16::from_le_bytes([c, d]) & 0x3FFF));
         }
+    };
+    let mut rest = file.get(12..).unwrap_or_default();
+    while let Some((name, data, next)) = webp_chunk(rest) {
+        look_at(data);
+        if name == b"ANMF" {
+            // A frame of an animation has chunks of its own: transparency, if it
+            // has that, and colors.
+            let mut rest = data.get(16..).unwrap_or_default();
+            for _ in 0..2 {
+                if let Some((_, data, next)) = webp_chunk(rest) {
+                    look_at(data);
+                    rest = next;
+                }
+            }
+        }
+        rest = next;
     }
+    largest
+}
+
+/// The name of the first chunk, everything from its contents on, and everything
+/// after it.
+fn webp_chunk(file: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let (header, data) = file.split_at_checked(8)?;
+    let length = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
+    let next = data.get(length..).unwrap_or_default();
+    Some((
+        &header[..4],
+        data,
+        next.get(length % 2..).unwrap_or_default(),
+    ))
 }
 
 fn rgb(pixel: &[u8]) -> [u8; 4] {
@@ -382,18 +413,21 @@ impl Shrinker {
         }
     }
 
-    /// Rows that never came stay transparent.
-    fn finish(mut self) -> Bitmap {
+    /// Rows that never came stay transparent. `None` if there is nothing else.
+    fn finish(mut self) -> Option<Bitmap> {
+        if self.pixels.is_empty() {
+            return None;
+        }
         let (width, height) = self.target;
         let count = width as usize * height as usize;
         let opaque = self.opaque && self.pixels.len() >= count;
         self.pixels.resize(count, 0);
-        Bitmap {
+        Some(Bitmap {
             width,
             height,
             pixels: self.pixels.into(),
             opaque,
-        }
+        })
     }
 }
 
@@ -490,7 +524,7 @@ mod tests {
             for row in rows {
                 shrinker.push(row.iter().copied());
             }
-            shrinker.finish()
+            shrinker.finish().unwrap()
         };
         let gray = |value| [value, value, value, 255];
         let bitmap = shrink((3, 1), (2, 1), &[&[gray(0), gray(90), gray(240)]]);
@@ -605,8 +639,66 @@ mod tests {
         // The largest frame there is, in a picture of a single pixel.
         let mut webp = b"RIFF\x40\0\0\0WEBPVP8X\x0A\0\0\0\0\0\0\0\0\0\0\0\0\0".to_vec();
         webp.extend(b"VP8 \x0A\0\0\0\x10\0\0\x9D\x01\x2A\xFF\x3F\xFF\x3F");
-        assert_eq!(webp_frame_size(&webp), Some((16383, 16383)));
+        assert_eq!(webp_frame_size(&webp), (16383, 16383));
         assert_eq!(full(&webp), None);
+    }
+
+    #[test]
+    fn webp_frames_cannot_hide_their_size() {
+        fn chunk(name: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let length = data.len() as u32;
+            [name, &length.to_le_bytes()[..], data].concat()
+        }
+        let frame = |[a, b]: [u8; 2]| [0x10, 0, 0, 0x9D, 0x01, 0x2A, a, b, a, b];
+        let (small, large) = (frame([1, 0]), frame([0xFF, 0x3F]));
+        let in_animation =
+            |chunks: &[Vec<u8>]| chunk(b"ANMF", &[&[0; 16], &*chunks.concat()].concat());
+        let color = |frame| chunk(b"VP8 ", frame);
+        let alpha = chunk(b"ALPH", &[0; 4]);
+
+        // The decoder takes the first frame of an animation, and the one outside
+        // of it otherwise.
+        for is_animated in [0, 2] {
+            let header = [is_animated, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            for chunks in [
+                [color(&small), in_animation(&[color(&large)])],
+                [in_animation(&[color(&small)]), color(&large)],
+                [color(&small), in_animation(&[alpha.clone(), color(&large)])],
+                // After transparency, any name will do.
+                [
+                    color(&small),
+                    in_animation(&[alpha.clone(), chunk(b"XXXX", &large)]),
+                ],
+            ] {
+                let mut file = b"RIFF\xFF\0\0\0WEBP".to_vec();
+                file.extend(chunk(b"VP8X", &header));
+                file.extend(chunk(b"ANIM", &[0; 6]));
+                file.extend(chunks.concat());
+                assert_eq!(webp_frame_size(&file), (16383, 16383));
+                assert_eq!(full(&file), None);
+            }
+        }
+        assert_eq!(webp_frame_size(LOSSY), (102, 70));
+        assert_eq!(webp_frame_size(LOSSLESS), (0, 0));
+    }
+
+    #[test]
+    fn files_without_any_rows_are_broken() {
+        let mut png = encode_png((20, 20), png::ColorType::Rgb, &[200; 1200]);
+        // Only 4 bytes of the pixels are there.
+        assert_eq!(full(&png[..45]), None);
+        png[28] = 1; // Interlaced.
+        let crc = png_crc(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(full(&png[..45]), None);
+
+        let header = 314;
+        assert_eq!(full(&PHOTO[..header]), None);
+        assert_eq!(full(&PHOTO[..800]), None);
+        assert!(full(&PHOTO[..1100]).is_some());
+        // Also in a size that leaves out detail while decoding.
+        assert_eq!(decode(&PHOTO[..header], |_| (10.0, 7.0)), None);
+        assert!(decode(PHOTO, |_| (10.0, 7.0)).is_some());
     }
 
     fn png_crc(bytes: &[u8]) -> u32 {

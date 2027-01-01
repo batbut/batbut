@@ -16,7 +16,7 @@ use crate::css::{
 };
 use crate::dom::{Dom, Element, NodeData, NodeId};
 use crate::fonts::Fonts;
-use crate::selector::{Key, Selector};
+use crate::selector::{Key, Matcher, Selector};
 
 /// Keeps a page from asking for glyphs that take gigabytes to draw.
 const MAX_FONT_SIZE: f32 = 1000.0;
@@ -25,6 +25,9 @@ const MAX_FONT_SIZE: f32 = 1000.0;
 const MONOSPACE_SCALE: f32 = 13.0 / 16.0;
 /// Far beyond any real page, but small enough for exact pixel arithmetic.
 const MAX_LENGTH: f32 = 1_000_000.0;
+/// How much work it counts as if a rule applies to an element, because it has to
+/// be sorted and remembered then.
+const MATCH_WORK: usize = 10;
 
 /// The values that layout and painting use. Lengths are in CSS pixels.
 #[derive(Clone, Debug, PartialEq)]
@@ -216,7 +219,7 @@ impl Styles {
             let mut visible = true;
             if let NodeData::Element(element) = &dom.node(node).data {
                 let parent = dom.node(node).parent.expect("elements have a parent");
-                let id = cascade.style(dom, node, element, ids[parent.index()]);
+                let id = cascade.style(node, element, ids[parent.index()]);
                 ids[node.index()] = id;
                 visible = cascade.styles[id as usize].display != Display::None;
             }
@@ -240,6 +243,7 @@ impl Styles {
 }
 
 struct Cascade<'a> {
+    matcher: Matcher<'a>,
     fonts: &'a Fonts,
     /// Font families looked up so far, `None` if not installed.
     families: HashMap<FontFamily, Option<FontFamily>>,
@@ -252,28 +256,26 @@ struct Cascade<'a> {
 }
 
 impl<'a> Cascade<'a> {
-    fn new(dom: &Dom, sheets: &HashMap<NodeId, String>, fonts: &'a Fonts) -> Self {
+    fn new(dom: &'a Dom, sheets: &HashMap<NodeId, String>, fonts: &'a Fonts) -> Self {
+        let mut room = css::MAX_PARTS;
         let mut rules = RuleSet::default();
-        rules.add(css::parse_stylesheet(include_str!("ua.css")), false);
+        let built_in = css::parse_stylesheet(include_str!("ua.css"), &mut room);
+        rules.add(built_in, false);
 
-        let mut next = Some(Dom::DOCUMENT);
-        while let Some(node) = next {
+        for node in dom.page_nodes() {
             if let Some(css) = sheets.get(&node) {
-                rules.add(css::parse_stylesheet(css), true);
+                rules.add(css::parse_stylesheet(css, &mut room), true);
             } else if let NodeData::Element(element) = &dom.node(node).data
                 && element.name.ns == ns!(html)
                 && element.name.local == local_name!("style")
                 && applies_to_screen(element)
-                && let Some(child) = dom.node(node).first_child
-                // The parser never puts anything but one text node in <style>.
-                && let NodeData::Text(css) = &dom.node(child).data
             {
-                rules.add(css::parse_stylesheet(css), true);
+                rules.add(css::parse_stylesheet(&dom.text(node), &mut room), true);
             }
-            next = dom.next(node, true);
         }
 
         Self {
+            matcher: Matcher::new(dom),
             fonts,
             families: HashMap::new(),
             rules,
@@ -283,8 +285,8 @@ impl<'a> Cascade<'a> {
         }
     }
 
-    fn style(&mut self, dom: &Dom, node: NodeId, element: &Element, parent: u32) -> u32 {
-        let mut key = self.rules.matching(dom, node, element);
+    fn style(&mut self, node: NodeId, element: &Element, parent: u32) -> u32 {
+        let mut key = self.rules.matching(&mut self.matcher, node, element);
         key.insert(0, parent);
 
         let inline = element
@@ -300,6 +302,11 @@ impl<'a> Cascade<'a> {
             .iter()
             .map(|&block| &self.rules.blocks[block as usize]);
         let blocks: Vec<&Declarations> = hints.iter().chain(rules).chain(&inline).collect();
+        for block in &blocks {
+            let declarations = block.normal.iter().chain(&block.important);
+            self.matcher
+                .work(declarations.map(Declaration::parts).sum());
+        }
         let style = compute(
             &self.styles[parent as usize],
             &blocks,
@@ -577,8 +584,9 @@ impl RuleSet {
         }
     }
 
-    /// The blocks that apply to an element, least important first.
-    fn matching(&self, dom: &Dom, node: NodeId, element: &Element) -> Vec<u32> {
+    /// The blocks that apply to an element, least important first. Only those of
+    /// the built-in stylesheet once the page took too much work.
+    fn matching(&self, matcher: &mut Matcher, node: NodeId, element: &Element) -> Vec<u32> {
         let id = element
             .attribute(&local_name!("id"))
             .and_then(|id| self.by_id.get(id));
@@ -587,19 +595,22 @@ impl RuleSet {
             .filter_map(|class| self.by_class.get(class));
         let tag = self.by_tag.get(&element.name.local);
 
-        let mut matching: Vec<_> = id
-            .into_iter()
-            .chain(classes)
-            .chain(tag)
-            .chain([&self.other])
-            .flatten()
-            .map(|&index| (index, &self.entries[index as usize]))
-            .filter(|(_, entry)| entry.selector.matches(dom, node))
-            .map(|(index, entry)| {
-                let order = (entry.from_page, entry.selector.specificity, index);
-                (order, entry.block)
-            })
-            .collect();
+        let groups = id.into_iter().chain(classes).chain(tag);
+        let mut matching = Vec::new();
+        for group in groups.chain([&self.other]) {
+            for &index in group {
+                let entry = &self.entries[index as usize];
+                // The built-in ones come first.
+                if entry.from_page && matcher.is_exhausted() {
+                    break;
+                }
+                if entry.selector.matches(matcher, node) {
+                    matcher.work(MATCH_WORK);
+                    let order = (entry.from_page, entry.selector.specificity, index);
+                    matching.push((order, entry.block));
+                }
+            }
+        }
         matching.sort_unstable();
         matching.into_iter().map(|(_, block)| block).collect()
     }
@@ -739,6 +750,62 @@ mod tests {
         let (_, styles) = styles(&page);
         // Initial, html, head, body, ul, li and b.
         assert_eq!(styles.distinct(), 7);
+    }
+
+    #[test]
+    fn only_built_in_rules_are_left_after_too_much_work() {
+        let html = "<style>p{color:red; display:inline} b{color:red}</style><p><b>x";
+        let dom = html::parse(html.as_bytes()).unwrap();
+        let fonts = Fonts::new("en-US".into(), fontdb::Database::new());
+        let sheets = HashMap::new();
+        let style = |is_exhausted, name| {
+            let mut cascade = Cascade::new(&dom, &sheets, &fonts);
+            if is_exhausted {
+                cascade.matcher.exhaust();
+            }
+            let (node, element) = dom
+                .page_nodes()
+                .find_map(|node| match &dom.node(node).data {
+                    NodeData::Element(element) if &*element.name.local == name => {
+                        Some((node, element))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let id = cascade.style(node, element, 0);
+            cascade.styles[id as usize].clone()
+        };
+        assert_eq!(style(false, "p").color.as_rgba(), RED);
+        assert_eq!(style(false, "p").display, Display::Inline);
+        assert_eq!(style(true, "p").color, Style::INITIAL.color);
+        assert_eq!(style(true, "p").display, Display::Block);
+        assert_eq!(style(true, "b").font_weight, 700);
+        // The contents of a stylesheet are never shown.
+        assert_eq!(style(true, "style").display, Display::None);
+    }
+
+    #[test]
+    fn looking_for_fonts_is_work() {
+        let fonts = Fonts::new("en-US".into(), fontdb::Database::new());
+        let work = |family: &str| {
+            let html = format!("<style>p{{font-family:{family}}}</style><p>");
+            let dom = html::parse(html.as_bytes()).unwrap();
+            let mut cascade = Cascade::new(&dom, &HashMap::new(), &fonts);
+            let node = dom.page_nodes().last().unwrap();
+            let NodeData::Element(element) = &dom.node(node).data else {
+                panic!("the last node is not <p>");
+            };
+            cascade.style(node, element, 0);
+            cascade.matcher.work_done()
+        };
+        assert_eq!(work(&["a"; 50].join(",")), work("a") + 49);
+        assert_eq!(work(&"a".repeat(6400)), work("a") + 100);
+    }
+
+    #[test]
+    fn long_stylesheets_are_read_to_the_end() {
+        let css = "b { margin: 0 } ".repeat(5000) + "p { color: red }";
+        assert_eq!(color(&format!("<style>{css}</style><p id=x>")), RED);
     }
 
     #[test]

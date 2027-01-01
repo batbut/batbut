@@ -511,7 +511,7 @@ impl<'a> Flow<'a> {
                 self.open_block(node, element, style, None);
             }
             let text = element.attribute(&local_name!("alt")).unwrap_or_default();
-            self.push_text(node, text);
+            self.push_text(node, &text[..text.floor_char_boundary(MAX_PIECE)]);
             return;
         }
 

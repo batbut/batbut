@@ -574,3 +574,81 @@ fn other_kinds_of_files_are_shown_too() {
     view.wait_for_content();
     assert!(view.text().contains("/%3Cb%3E"));
 }
+
+#[test]
+fn long_lines_are_laid_out_in_pieces() {
+    // About 300 KB each.
+    let text = "1234567, ".repeat(33_000);
+    let html = format!("<title>x</title><p>{text}");
+    let css = format!("<body><style style='display: block'>{text}");
+    let server = files(&[
+        ("/json", "application/json", text.as_bytes()),
+        ("/html", "text/html", html.as_bytes()),
+        ("/css", "text/html", css.as_bytes()),
+    ]);
+    for path in ["/json", "/html", "/css"] {
+        let mut view = View::open(server.url(path));
+        view.wait_for_content();
+        let content = view.page.content().unwrap();
+        let mut layout = Layout::new(content, 800, 1.0);
+        layout.extend_to(content, &mut view.fonts, 600.0);
+        assert!(!layout.is_complete(), "{path}");
+        assert!(view.text().ends_with(&text));
+    }
+}
+
+#[test]
+fn descriptions_of_images_are_not_endless() {
+    let html = format!("<img alt='{}'>", "1234567, ".repeat(33_000));
+    let server = files(&[("/", "text/html", html.as_bytes())]);
+    let mut view = View::open(server.url("/"));
+    view.wait_for_content();
+    let layout = view.lay_out();
+    let glyphs: usize = layout.runs.iter().map(|run| layout.glyphs(run).len()).sum();
+    assert!((1000..10_000).contains(&glyphs), "{glyphs}");
+}
+
+#[test]
+fn templates_do_not_style_the_page() {
+    let html = b"<head><template><title>wrong</title><base href=/wrong/>\
+        <link rel=stylesheet href=a.css><style>p { margin-left: 50px }</style></template>\
+        <title>right</title><link rel=stylesheet href=b.css><p>x";
+    let server = files(&[
+        ("/", "text/html", html),
+        ("/wrong/a.css", "text/css", b"p { margin-left: 90px }"),
+        ("/b.css", "text/css", b"body { margin: 0 }"),
+    ]);
+    let mut view = View::open(server.url("/"));
+    view.wait_for_content();
+    assert_eq!(server.paths(), ["/", "/b.css"]);
+    let layout = view.lay_out();
+    assert_eq!(layout.glyphs(&layout.runs[0])[0].x, 0.0);
+    assert_eq!(view.page.title(), "http://127.0.0.1 — right");
+}
+
+#[test]
+fn files_do_not_look_like_websites() {
+    let name = format!("batbut-test-{} title.html", std::process::id());
+    let path = std::env::temp_dir().join(&name);
+    std::fs::write(
+        &path,
+        "<meta charset=utf-8><title>\u{202E}bank.example\u{61C} — Login</title>x",
+    )
+    .unwrap();
+    let mut view = View::open(Url::from_file_path(&path).unwrap());
+    view.wait_for_content();
+    let _ = std::fs::remove_file(&path);
+    let expected = format!("file: {name} — bank.example — Login");
+    assert_eq!(view.page.title(), expected);
+}
+
+#[test]
+fn the_first_base_with_an_address_counts() {
+    let html =
+        b"<svg><base href=/svg/></svg><base target=_blank><base href=/css/><base href=/other/>\
+        <link rel=stylesheet href=a.css>x";
+    let server = files(&[("/", "text/html", html), ("/css/a.css", "text/css", b"")]);
+    let mut view = View::open(server.url("/"));
+    view.wait_for_content();
+    assert_eq!(server.paths(), ["/", "/css/a.css"]);
+}

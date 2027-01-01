@@ -17,6 +17,15 @@ use crate::selector::{self, Selector};
 
 pub(crate) type Result<T> = std::result::Result<T, ParseError<()>>;
 
+/// How many conditions and declarations all stylesheets of a page can have
+/// together. That is several MB of normal CSS, but one of them can also be written
+/// in 2 bytes, and then takes a hundred times as much in memory.
+pub const MAX_PARTS: usize = 500_000;
+/// The same for a `style` attribute, which is not kept.
+const MAX_INLINE_PARTS: usize = 10_000;
+/// More fonts than this in one list are a mistake.
+const MAX_FAMILIES: usize = 100;
+
 #[derive(Debug)]
 pub struct Rule {
     pub selectors: Vec<Selector>,
@@ -95,6 +104,17 @@ pub enum Property {
     BoxSizing,
 }
 
+impl Declaration {
+    /// How much it counts towards [`MAX_PARTS`], and as work each time it is used.
+    pub fn parts(&self) -> usize {
+        match self {
+            // Each font is looked up by its name.
+            Self::FontFamily(families) => families.iter().map(FontFamily::parts).sum(),
+            _ => 1,
+        }
+    }
+}
+
 impl Property {
     pub fn is_inherited(self) -> bool {
         matches!(
@@ -154,6 +174,15 @@ pub enum FontFamily {
     SansSerif,
     Monospace,
     Named(Rc<str>),
+}
+
+impl FontFamily {
+    fn parts(&self) -> usize {
+        match self {
+            Self::Named(name) => 1 + name.len() / selector::BYTES_PER_STEP,
+            _ => 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -243,21 +272,30 @@ pub enum ListStyle {
     UpperRoman,
 }
 
-pub fn parse_stylesheet(css: &str) -> Vec<Rule> {
+/// Parses rules with at most `room` parts, and lowers that by how many there are.
+/// Once there is no room, all rules are invalid.
+pub fn parse_stylesheet(css: &str, room: &mut usize) -> Vec<Rule> {
     let mut input = Parser::new(css);
-    StyleSheetParser::new(&mut input, &mut RuleParser)
+    StyleSheetParser::new(&mut input, &mut RuleParser { room })
         .filter_map(std::result::Result::ok)
         .collect()
 }
 
 /// Parses the contents of a `style` attribute.
 pub fn parse_declarations(css: &str) -> Declarations {
-    declarations(&mut Parser::new(css))
+    let mut room = MAX_INLINE_PARTS;
+    declarations(&mut Parser::new(css), &mut room)
 }
 
-fn declarations(input: &mut Parser) -> Declarations {
+fn declarations(input: &mut Parser, room: &mut usize) -> Declarations {
     let mut result = Declarations::default();
     for (declarations, important) in RuleBodyParser::new(input, &mut BodyParser).flatten() {
+        let parts: usize = declarations.iter().map(Declaration::parts).sum();
+        if parts > *room {
+            *room = 0;
+            break;
+        }
+        *room -= parts;
         if important {
             result.important.extend(declarations);
         } else {
@@ -267,15 +305,17 @@ fn declarations(input: &mut Parser) -> Declarations {
     result
 }
 
-struct RuleParser;
+struct RuleParser<'a> {
+    room: &'a mut usize,
+}
 
-impl<'i> QualifiedRuleParser<'i> for RuleParser {
+impl<'i> QualifiedRuleParser<'i> for RuleParser<'_> {
     type Prelude = Vec<Selector>;
     type QualifiedRule = Rule;
     type Error = ();
 
     fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<Vec<Selector>> {
-        selector::parse_list(input)
+        selector::parse_list(input, self.room)
     }
 
     fn parse_block(
@@ -286,13 +326,13 @@ impl<'i> QualifiedRuleParser<'i> for RuleParser {
     ) -> Result<Rule> {
         Ok(Rule {
             selectors,
-            declarations: declarations(input),
+            declarations: declarations(input, self.room),
         })
     }
 }
 
 /// At-rules such as `@media` are not supported yet and skipped as a whole.
-impl AtRuleParser<'_> for RuleParser {
+impl AtRuleParser<'_> for RuleParser<'_> {
     type Prelude = ();
     type AtRule = Rule;
     type Error = ();
@@ -771,7 +811,12 @@ fn font(input: &mut Parser, out: &mut Vec<Declaration>) -> Result<()> {
 }
 
 fn font_family(input: &mut Parser) -> Result<Rc<[FontFamily]>> {
+    let mut count = 0;
     let families = input.parse_comma_separated(|input| -> Result<FontFamily> {
+        count += 1;
+        if count > MAX_FAMILIES {
+            return unexpected();
+        }
         if let Ok(name) = input.try_parse(Parser::expect_string_cloned) {
             return Ok(FontFamily::Named((&*name).into()));
         }
@@ -1057,9 +1102,35 @@ mod tests {
         let rules = parse_stylesheet(
             "@import 'x.css'; a:unknown { color: red } @media print { b { color: red } } \
              } c { color: red } /* open */ d { color: red",
+            &mut MAX_PARTS.clone(),
         );
         // The stray `}` makes `} c` an invalid selector.
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].declarations.normal.len(), 1);
+    }
+
+    #[test]
+    fn rules_stop_when_there_are_too_many() {
+        let mut room = 20;
+        let mut count = |css| {
+            let rules = parse_stylesheet(css, &mut room);
+            let blocks = rules.iter().map(|rule| &rule.declarations.normal);
+            (rules.len(), blocks.map(Vec::len).sum::<usize>(), room)
+        };
+        assert_eq!(count("a{} b.c{margin:0}"), (2, 4, 13));
+        // All selectors count, and every font in a list.
+        assert_eq!(count("a:is(b, .c), *{}"), (1, 0, 8));
+        assert_eq!(count("a{font-family:b,c,d}"), (1, 1, 4));
+        // What does not fit is left out, and so is everything after it.
+        assert_eq!(count("a{margin:0} b{}"), (1, 0, 0));
+        assert_eq!(count("a{}"), (0, 0, 0));
+
+        let many = "margin:0;".repeat(MAX_INLINE_PARTS);
+        assert_eq!(parse_declarations(&many).normal.len(), MAX_INLINE_PARTS);
+        let list = |count| format!("font-family:{}", vec!["a"; count].join(","));
+        assert_eq!(parse_declarations(&list(MAX_FAMILIES)).normal.len(), 1);
+        assert_eq!(parse_declarations(&list(MAX_FAMILIES + 1)).normal.len(), 0);
+        let long = parse_declarations(&format!("font-family:{}", "a".repeat(6400)));
+        assert_eq!(long.normal[0].parts(), 101);
     }
 }

@@ -1,13 +1,22 @@
 //! Parses CSS selectors and matches them against the document.
 
+use std::collections::HashMap;
+
 use cssparser::{ParseError, Parser, Token, match_ignore_ascii_case, parse_nth};
-use html5ever::{LocalName, local_name};
+use html5ever::{LocalName, QualName, local_name};
 
 use crate::css::Result;
 use crate::dom::{Dom, Element, NodeData, NodeId};
 
 /// Keeps matching, which is recursive, from going too deep.
-const MAX_COMPOUNDS: usize = 256;
+const MAX_DEPTH: usize = 256;
+/// Limits how long a page can keep us busy with finding the rules for all of its
+/// elements. An article of 1 MB with 9000 rules takes 4 million steps.
+const MAX_WORK: usize = 100_000_000;
+/// How many bytes of text can be looked through in one step.
+pub(crate) const BYTES_PER_STEP: usize = 64;
+/// The same for finding an attribute among the others of an element.
+const ATTRIBUTES_PER_STEP: usize = 16;
 
 #[derive(Debug)]
 pub struct Selector {
@@ -15,6 +24,8 @@ pub struct Selector {
     compounds: Vec<Compound>,
     /// Ids, classes and tags, in 10 bits each.
     pub specificity: u32,
+    /// How deep matching can go, with the selectors inside this one.
+    depth: u32,
 }
 
 /// Conditions on a single element, such as `a.external`.
@@ -72,6 +83,16 @@ struct Nth {
     of_type: bool,
 }
 
+/// A document to match selectors against, and what was found out about it while
+/// doing that.
+pub struct Matcher<'a> {
+    pub dom: &'a Dom,
+    /// The position of every element among its siblings, for each way to count
+    /// them. Filled in for all siblings at once, and zero until then.
+    positions: [Vec<u32>; 4],
+    work_left: usize,
+}
+
 /// The most selective part of a selector, to look up candidates quickly.
 pub enum Key<'a> {
     Id(&'a str),
@@ -80,20 +101,23 @@ pub enum Key<'a> {
     Any,
 }
 
-pub fn parse_list(input: &mut Parser) -> Result<Vec<Selector>> {
-    input.parse_comma_separated(parse_selector)
+/// Parses selectors with at most `room` conditions, and lowers that by how many
+/// there are.
+pub fn parse_list(input: &mut Parser, room: &mut usize) -> Result<Vec<Selector>> {
+    input.parse_comma_separated(|input| parse_selector(input, room))
 }
 
-fn parse_selector(input: &mut Parser) -> Result<Selector> {
-    let mut compounds: Vec<Compound> = Vec::new();
+fn parse_selector(input: &mut Parser, room: &mut usize) -> Result<Selector> {
+    // Most have only one, so more room than that would be a waste.
+    let mut compounds: Vec<Compound> = Vec::with_capacity(1);
     let mut combinator = None;
     loop {
         input.skip_whitespace();
         compounds.push(Compound {
-            parts: parse_compound(input)?,
+            parts: parse_compound(input, room)?,
             combinator,
         });
-        if compounds.len() > MAX_COMPOUNDS {
+        if compounds.len() > MAX_DEPTH {
             return Err(ParseError::unexpected_token());
         }
 
@@ -116,20 +140,23 @@ fn parse_selector(input: &mut Parser) -> Result<Selector> {
         });
     }
 
-    let specificity = compounds
-        .iter()
-        .flat_map(|compound| &compound.parts)
-        .map(Part::specificity)
-        .fold(0, add_specificity);
+    let parts = || compounds.iter().flat_map(|compound| &compound.parts);
+    let specificity = parts().map(Part::specificity).fold(0, add_specificity);
+    let inside = parts().flat_map(Part::selectors).map(|inner| inner.depth);
+    let depth = compounds.len() as u32 + inside.max().unwrap_or(0);
+    if depth > MAX_DEPTH as u32 {
+        return Err(ParseError::unexpected_token());
+    }
     compounds.reverse();
     Ok(Selector {
         compounds,
         specificity,
+        depth,
     })
 }
 
-fn parse_compound(input: &mut Parser) -> Result<Vec<Part>> {
-    let mut parts = Vec::new();
+fn parse_compound(input: &mut Parser, room: &mut usize) -> Result<Vec<Part>> {
+    let mut parts = Vec::with_capacity(1);
     let mut any = false;
     loop {
         let start = input.state();
@@ -148,12 +175,15 @@ fn parse_compound(input: &mut Parser) -> Result<Vec<Part>> {
                 _ => return Err(ParseError::unexpected_token()),
             },
             Token::SquareBracketBlock => parts.push(input.parse_nested_block(parse_attribute)?),
-            Token::Colon => parts.push(parse_pseudo(input)?),
+            Token::Colon => parts.push(parse_pseudo(input, room)?),
             _ => {
                 input.reset(&start);
                 break;
             }
         }
+        *room = room
+            .checked_sub(1)
+            .ok_or_else(ParseError::unexpected_token)?;
         any = true;
     }
     if any {
@@ -182,7 +212,7 @@ fn parse_attribute(input: &mut Parser) -> Result<Part> {
 }
 
 /// Parses what follows the first colon.
-fn parse_pseudo(input: &mut Parser) -> Result<Part> {
+fn parse_pseudo(input: &mut Parser, room: &mut usize) -> Result<Part> {
     let nth = |step, offset, from_end, of_type| {
         Part::Nth(Nth {
             step,
@@ -218,12 +248,12 @@ fn parse_pseudo(input: &mut Parser) -> Result<Part> {
                 "nth-last-child" => (true, false),
                 "nth-of-type" => (false, true),
                 "nth-last-of-type" => (true, true),
-                "is" => return parse_list(input).map(Part::Is),
-                "where" => return parse_list(input).map(|mut list| {
+                "is" => return parse_list(input, room).map(Part::Is),
+                "where" => return parse_list(input, room).map(|mut list| {
                     list.iter_mut().for_each(|selector| selector.specificity = 0);
                     Part::Is(list)
                 }),
-                "not" => return parse_list(input).map(Part::Not),
+                "not" => return parse_list(input, room).map(Part::Not),
                 _ => return Err(ParseError::unexpected_token()),
             };
             let (step, offset) = parse_nth(input)?;
@@ -268,43 +298,146 @@ impl Selector {
         .unwrap_or(Key::Any)
     }
 
-    pub fn matches(&self, dom: &Dom, node: NodeId) -> bool {
-        matches!(self.match_from(0, dom, node), Outcome::Match)
+    pub fn matches(&self, matcher: &mut Matcher, node: NodeId) -> bool {
+        matches!(self.match_from(0, matcher, node), Outcome::Match)
     }
 
-    fn match_from(&self, index: usize, dom: &Dom, node: NodeId) -> Outcome {
+    fn match_from(&self, index: usize, matcher: &mut Matcher, node: NodeId) -> Outcome {
+        if index > 0 && matcher.is_exhausted() {
+            return Outcome::Fail;
+        }
         let compound = &self.compounds[index];
-        if !compound.parts.iter().all(|part| part.matches(dom, node)) {
+        let parts = &compound.parts;
+        let failed = parts.iter().position(|part| !part.matches(matcher, node));
+        matcher.work(1 + failed.unwrap_or(parts.len()));
+        if failed.is_some() {
             return Outcome::TryNext;
         }
-        let rest = |node| self.match_from(index + 1, dom, node);
+        let dom = matcher.dom;
+        let rest = |matcher: &mut Matcher, node| self.match_from(index + 1, matcher, node);
         match compound.combinator {
             None => Outcome::Match,
-            Some(Combinator::Child) => parent_element(dom, node).map_or(Outcome::Fail, rest),
-            Some(Combinator::NextSibling) => {
-                previous_element(dom, node).map_or(Outcome::TryNext, rest)
+            Some(Combinator::Child) => {
+                parent_element(dom, node).map_or(Outcome::Fail, |node| rest(matcher, node))
             }
+            Some(Combinator::NextSibling) => matcher
+                .previous_element(node)
+                .map_or(Outcome::TryNext, |node| rest(matcher, node)),
             Some(Combinator::Descendant) => {
                 let mut ancestor = parent_element(dom, node);
                 while let Some(node) = ancestor {
-                    match rest(node) {
-                        Outcome::TryNext => ancestor = parent_element(dom, node),
+                    match rest(matcher, node) {
+                        Outcome::TryNext | Outcome::TryAncestor => {
+                            ancestor = parent_element(dom, node);
+                        }
                         outcome => return outcome,
                     }
                 }
                 Outcome::Fail
             }
             Some(Combinator::LaterSibling) => {
-                let mut sibling = previous_element(dom, node);
+                let mut sibling = matcher.previous_element(node);
                 while let Some(node) = sibling {
-                    match rest(node) {
-                        Outcome::TryNext => sibling = previous_element(dom, node),
+                    match rest(matcher, node) {
+                        Outcome::TryNext => sibling = matcher.previous_element(node),
                         outcome => return outcome,
                     }
                 }
-                Outcome::TryNext
+                Outcome::TryAncestor
             }
         }
+    }
+}
+
+impl<'a> Matcher<'a> {
+    pub fn new(dom: &'a Dom) -> Self {
+        Self {
+            dom,
+            positions: Default::default(),
+            work_left: MAX_WORK,
+        }
+    }
+
+    pub fn work(&mut self, steps: usize) {
+        self.work_left = self.work_left.saturating_sub(steps);
+    }
+
+    /// Whether the page took so much work that only the simplest selectors still
+    /// match.
+    pub fn is_exhausted(&self) -> bool {
+        self.work_left == 0
+    }
+
+    #[cfg(test)]
+    pub fn exhaust(&mut self) {
+        self.work_left = 0;
+    }
+
+    #[cfg(test)]
+    pub fn work_done(&self) -> usize {
+        MAX_WORK - self.work_left
+    }
+
+    fn previous_element(&mut self, node: NodeId) -> Option<NodeId> {
+        let mut sibling = self.dom.node(node).previous_sibling;
+        while let Some(node) = sibling {
+            self.work(1);
+            if element(self.dom, node).is_some() {
+                return sibling;
+            }
+            sibling = self.dom.node(node).previous_sibling;
+        }
+        None
+    }
+
+    fn attribute(&mut self, element: &'a Element, name: &LocalName) -> Option<&'a str> {
+        self.work(element.attributes.len() / ATTRIBUTES_PER_STEP);
+        let value = element.attribute(name)?;
+        self.work(value.len() / BYTES_PER_STEP);
+        Some(value)
+    }
+
+    /// The position of an element among its siblings, or among those with the
+    /// same name. The first one is 1.
+    fn position(&mut self, node: NodeId, from_end: bool, of_type: bool) -> u32 {
+        let dom = self.dom;
+        let positions = &mut self.positions[2 * usize::from(from_end) + usize::from(of_type)];
+        positions.resize(dom.len(), 0);
+        if positions[node.index()] > 0 {
+            return positions[node.index()];
+        }
+
+        // Counting again for each sibling would take time by the square of how
+        // many there are.
+        let parent = dom.node(node).parent.expect("elements have a parent");
+        let mut sibling = if from_end {
+            dom.node(parent).last_child
+        } else {
+            dom.node(parent).first_child
+        };
+        let mut count = 0;
+        let mut counts: HashMap<&QualName, u32> = HashMap::new();
+        let mut steps = 0;
+        while let Some(id) = sibling {
+            if let Some(element) = element(dom, id) {
+                let count = if of_type {
+                    counts.entry(&element.name).or_default()
+                } else {
+                    &mut count
+                };
+                *count += 1;
+                positions[id.index()] = *count;
+            }
+            sibling = if from_end {
+                dom.node(id).previous_sibling
+            } else {
+                dom.node(id).next_sibling
+            };
+            steps += 1;
+        }
+        let position = positions[node.index()];
+        self.work(steps);
+        position
     }
 }
 
@@ -312,6 +445,9 @@ enum Outcome {
     Match,
     /// Not with this element, but another ancestor or sibling could work.
     TryNext,
+    /// The siblings ran out, so only another ancestor could work. Without this,
+    /// `p ~ p ~ p ~ p` takes time by the fourth power of how many there are.
+    TryAncestor,
     /// The ancestors ran out, so starting from one higher up is pointless. Without
     /// this, `div div div div p` takes exponential time in nested `<div>`s.
     Fail,
@@ -329,35 +465,40 @@ impl Part {
         }
     }
 
-    fn matches(&self, dom: &Dom, node: NodeId) -> bool {
+    /// The selectors inside this one.
+    fn selectors(&self) -> &[Selector] {
+        match self {
+            Self::Is(list) | Self::Not(list) => list,
+            _ => &[],
+        }
+    }
+
+    fn matches(&self, matcher: &mut Matcher, node: NodeId) -> bool {
+        let dom = matcher.dom;
         let Some(element) = element(dom, node) else {
             return false;
         };
         match self {
             Self::Tag(name) => element.name.local == *name,
-            Self::Id(id) => element.attribute(&local_name!("id")) == Some(id),
-            Self::Class(class) => element.classes().any(|name| name == &**class),
-            Self::Attribute(name, test, expected) => element
-                .attribute(name)
+            Self::Id(id) => matcher.attribute(element, &local_name!("id")) == Some(id),
+            Self::Class(class) => matcher
+                .attribute(element, &local_name!("class"))
+                .is_some_and(|value| AttributeTest::Word.matches(value, class)),
+            Self::Attribute(name, test, expected) => matcher
+                .attribute(element, name)
                 .is_some_and(|value| test.matches(value, expected)),
             Self::Root => dom.node(node).parent == Some(Dom::DOCUMENT),
             Self::Empty => dom.node(node).first_child.is_none(),
             Self::Link => {
                 element.name.local == local_name!("a")
-                    && element.attribute(&local_name!("href")).is_some()
+                    && matcher.attribute(element, &local_name!("href")).is_some()
             }
-            Self::Nth(nth) => nth.matches(dom, node, element),
-            &Self::Only { of_type } => [false, true].into_iter().all(|from_end| {
-                let first = Nth {
-                    step: 0,
-                    offset: 1,
-                    from_end,
-                    of_type,
-                };
-                first.matches(dom, node, element)
-            }),
-            Self::Is(list) => list.iter().any(|selector| selector.matches(dom, node)),
-            Self::Not(list) => !list.iter().any(|selector| selector.matches(dom, node)),
+            Self::Nth(nth) => nth.matches(matcher.position(node, nth.from_end, nth.of_type)),
+            &Self::Only { of_type } => [false, true]
+                .into_iter()
+                .all(|from_end| matcher.position(node, from_end, of_type) == 1),
+            Self::Is(list) => list.iter().any(|selector| selector.matches(matcher, node)),
+            Self::Not(list) => !list.iter().any(|selector| selector.matches(matcher, node)),
             Self::Never => false,
         }
     }
@@ -382,28 +523,9 @@ impl AttributeTest {
 }
 
 impl Nth {
-    fn matches(self, dom: &Dom, node: NodeId, element: &Element) -> bool {
-        let mut position: i32 = 1;
-        let mut sibling = node;
-        loop {
-            let node = dom.node(sibling);
-            let next = if self.from_end {
-                node.next_sibling
-            } else {
-                node.previous_sibling
-            };
-            match next {
-                Some(next) => sibling = next,
-                None => break,
-            }
-            if let NodeData::Element(other) = &dom.node(sibling).data
-                && (!self.of_type || other.name == element.name)
-            {
-                position += 1;
-            }
-        }
-        let distance = position - self.offset;
-        match self.step {
+    fn matches(self, position: u32) -> bool {
+        let distance = i64::from(position) - i64::from(self.offset);
+        match i64::from(self.step) {
             0 => distance == 0,
             step => distance % step == 0 && distance / step >= 0,
         }
@@ -423,17 +545,6 @@ fn parent_element(dom: &Dom, node: NodeId) -> Option<NodeId> {
         .filter(|&parent| parent != Dom::DOCUMENT)
 }
 
-fn previous_element(dom: &Dom, node: NodeId) -> Option<NodeId> {
-    let mut sibling = dom.node(node).previous_sibling;
-    while let Some(node) = sibling {
-        if element(dom, node).is_some() {
-            return sibling;
-        }
-        sibling = dom.node(node).previous_sibling;
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,7 +556,9 @@ mod tests {
 
     fn parse(selector: &str) -> Option<Selector> {
         let mut input = Parser::new(selector);
-        let mut list = input.parse_entirely(parse_list).ok()?;
+        let mut room = usize::MAX;
+        let list = input.parse_entirely(|input| parse_list(input, &mut room));
+        let mut list = list.ok()?;
         assert_eq!(list.len(), 1);
         list.pop()
     }
@@ -454,13 +567,14 @@ mod tests {
     fn matching(selector: &str) -> String {
         let dom = html::parse(PAGE.as_bytes()).unwrap();
         let selector = parse(selector).unwrap_or_else(|| panic!("invalid: {selector}"));
+        let mut matcher = Matcher::new(&dom);
         let mut result = String::new();
         let mut node = Some(Dom::DOCUMENT);
         while let Some(id) = node {
             if let NodeData::Text(text) = &dom.node(id).data
                 && let Some(parent) = dom.node(id).parent
                 && element(&dom, parent).unwrap().name.local != local_name!("div")
-                && selector.matches(&dom, parent)
+                && selector.matches(&mut matcher, parent)
             {
                 result.push_str(text);
             }
@@ -487,6 +601,11 @@ mod tests {
         assert_eq!(matching("p ~ a"), "3");
         assert_eq!(matching("body .a>section p"), "4");
         assert_eq!(matching("section section p"), "");
+        assert_eq!(matching("a ~ p"), "");
+        assert_eq!(matching("p ~ p ~ section > p"), "4");
+        // No sibling of the section works, but one of an element around it does.
+        assert_eq!(matching("head ~ body p"), "124");
+        assert_eq!(matching("head ~ * p"), "124");
     }
 
     #[test]
@@ -505,6 +624,9 @@ mod tests {
         assert_eq!(matching("p:nth-child(2)"), "2");
         assert_eq!(matching(":nth-child(odd)"), "134");
         assert_eq!(matching("p:nth-last-of-type(1)"), "24");
+        assert_eq!(matching("p:nth-of-type(2)"), "2");
+        assert_eq!(matching(":nth-last-child(2)"), "3");
+        assert_eq!(matching("p:nth-child(n-2147483648)"), "124");
         assert_eq!(matching("p:only-child"), "4");
         assert_eq!(matching("p:not(.b, :only-child)"), "1");
         assert_eq!(matching(":is(section, .c) > p"), "4");
@@ -529,15 +651,98 @@ mod tests {
         assert_eq!(specificity("p:only-child"), CLASS + TAG);
     }
 
+    /// Tries a selector on every node. Returns how often it matches and how much
+    /// work that was.
+    fn count(page: &str, selector: &str) -> (usize, usize) {
+        let dom = html::parse(page.as_bytes()).unwrap();
+        let selector = parse(selector).unwrap();
+        let mut matcher = Matcher::new(&dom);
+        let nodes = dom.page_nodes();
+        let count = nodes
+            .filter(|&node| selector.matches(&mut matcher, node))
+            .count();
+        (count, matcher.work_done())
+    }
+
+    #[test]
+    fn siblings_are_not_counted_for_each_of_them() {
+        let page = "<p>".repeat(1000);
+        for selector in [
+            "p:nth-child(2)",
+            "p:nth-last-of-type(2)",
+            "p:nth-child(n+1000)",
+        ] {
+            let (matches, work) = count(&page, selector);
+            assert_eq!(matches, 1, "{selector}");
+            assert!(work < 5000, "{selector}: {work}");
+        }
+        assert_eq!(count(&page, "p:nth-child(even)").0, 500);
+    }
+
+    #[test]
+    fn several_siblings_do_not_take_polynomial_time() {
+        let (matches, work) = count(&"<p>".repeat(100), "a ~ p ~ p ~ p ~ p");
+        assert_eq!(matches, 0);
+        assert!(work < 100_000, "{work}");
+    }
+
+    #[test]
+    fn matching_stops_when_it_takes_too_much_work() {
+        let dom = html::parse("<p><b>x".as_bytes()).unwrap();
+        let bold = dom.page_nodes().nth(5).unwrap();
+        let mut matcher = Matcher::new(&dom);
+        let matches =
+            |selector, matcher: &mut Matcher| parse(selector).unwrap().matches(matcher, bold);
+        assert!(matches("p b", &mut matcher));
+        matcher.exhaust();
+        assert!(!matches("p b", &mut matcher));
+        assert!(matches("b", &mut matcher));
+    }
+
+    #[test]
+    fn long_attributes_take_more_work() {
+        let page = |length| format!("<p class='{}'>", "a ".repeat(length));
+        let work = |length| count(&page(length), "p.b").1;
+        assert!(work(100_000) > work(1) + 1000);
+
+        // So do many of them, for every condition that looks for one.
+        let many: String = (0..2000).map(|i| format!(" a{i}")).collect();
+        for selector in ["p[x]", "p.x", "p#x", "a:link"] {
+            let tag = &selector[..1];
+            let (_, work) = count(&format!("<{tag}{many}>"), selector);
+            assert!(work > 100, "{selector}: {work}");
+        }
+    }
+
+    #[test]
+    fn every_condition_is_work() {
+        for condition in ["[x]", ".a", "#b", ":first-child", ":empty"] {
+            let selector = format!("p{}.c", condition.repeat(1000));
+            let (matches, work) = count("<p x class=a id=b>", &selector);
+            assert_eq!(matches, 0);
+            assert!(work > 1000, "{condition}: {work}");
+        }
+    }
+
+    #[test]
+    fn nested_lists_do_not_overflow_the_stack() {
+        let nested = |levels| {
+            (0..levels).fold("p".to_string(), |inner, _| {
+                format!("p:is({inner}){}", " + p".repeat(99))
+            })
+        };
+        assert!(parse(&nested(2)).is_some());
+        assert!(parse(&nested(3)).is_none());
+    }
+
     #[test]
     fn nested_descendants_do_not_take_exponential_time() {
         let page = "<div>".repeat(200) + "<p>x";
         let dom = html::parse(page.as_bytes()).unwrap();
         let selector = parse(&("section ".to_string() + &"div ".repeat(40) + "p")).unwrap();
-        let mut node = Some(Dom::DOCUMENT);
-        while let Some(id) = node {
-            assert!(!selector.matches(&dom, id));
-            node = dom.next(id, true);
+        let mut matcher = Matcher::new(&dom);
+        for node in dom.page_nodes() {
+            assert!(!selector.matches(&mut matcher, node));
         }
     }
 }
