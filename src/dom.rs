@@ -57,11 +57,19 @@ const _: () = assert!(size_of::<Node>() <= 72);
 #[derive(Debug)]
 pub struct Dom {
     nodes: Vec<Node>,
+    /// Whether the end was left out, because the document asks for too much.
+    pub is_cut: bool,
+    /// The name of the element that the address points to, if it points to one.
+    pub target: Option<String>,
 }
 
 impl Default for Dom {
     fn default() -> Self {
-        let mut dom = Self { nodes: Vec::new() };
+        let mut dom = Self {
+            nodes: Vec::new(),
+            is_cut: false,
+            target: None,
+        };
         dom.create(NodeData::Document);
         dom
     }
@@ -95,6 +103,22 @@ impl Dom {
             node = self.node(node.parent?);
         }
         node.next_sibling
+    }
+
+    /// Like `next`, but only for what is inside `root`. It does not look at what is
+    /// around that, which takes long in deeply nested pages.
+    pub fn next_inside(&self, root: NodeId, mut id: NodeId, descend: bool) -> Option<NodeId> {
+        if let Some(child) = self.node(id).first_child.filter(|_| descend) {
+            return Some(child);
+        }
+        while id != root {
+            let node = self.node(id);
+            if node.next_sibling.is_some() {
+                return node.next_sibling;
+            }
+            id = node.parent?;
+        }
+        None
     }
 
     /// The nodes of the page in document order. What is inside a `<template>` is
@@ -152,6 +176,23 @@ impl Dom {
         if let Some(text) = self.extend_text(previous, text) {
             let child = self.create(NodeData::Text(text));
             self.insert_before(sibling, child);
+        }
+    }
+
+    /// Opens every `<details>`, for those who cannot click on it.
+    pub fn open_details(&mut self) {
+        let open = QualName::new(None, ns!(), local_name!("open"));
+        for node in &mut self.nodes {
+            if let NodeData::Element(element) = &mut node.data
+                && element.name.ns == ns!(html)
+                && element.name.local == local_name!("details")
+                && element.attribute(&open.local).is_none()
+            {
+                element.attributes.push(Attribute {
+                    name: open.clone(),
+                    value: StrTendril::new(),
+                });
+            }
         }
     }
 

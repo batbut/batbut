@@ -24,7 +24,11 @@ const MAX_WAITING_PIXELS: usize = 16_000_000;
 
 /// Something to load.
 pub enum Job {
-    Document(Url),
+    Document {
+        url: Url,
+        /// The one that leads there, if it was not a person.
+        page: Option<Origin>,
+    },
     Stylesheet {
         node: NodeId,
         url: Url,
@@ -53,7 +57,7 @@ impl Job {
     /// What to deliver if nothing can be done about it.
     fn failed(&self) -> Event {
         match self {
-            Self::Document(_) => Event::Document(Err(Error::unexpected())),
+            Self::Document { .. } => Event::Document(Err(Error::unexpected())),
             Self::Stylesheet { node, .. } => Event::Stylesheet(*node, None),
             Self::Image { nodes, .. } => Event::Image(nodes.clone(), None, None),
         }
@@ -111,7 +115,7 @@ impl Waiting {
 pub struct Loader(Arc<Shared>);
 
 struct Shared {
-    client: Client,
+    client: Arc<Client>,
     queue: Mutex<Queue>,
     waiting: Arc<Waiting>,
     deliver: Box<dyn Fn(Event) + Send + Sync>,
@@ -125,9 +129,12 @@ struct Queue {
 
 impl Loader {
     /// `deliver` is called from other threads with everything that is done.
-    pub fn new(client: Client, deliver: impl Fn(Event) + Send + Sync + 'static) -> Self {
+    pub fn new(
+        client: impl Into<Arc<Client>>,
+        deliver: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Self {
         Self(Arc::new(Shared {
-            client,
+            client: client.into(),
             queue: Mutex::default(),
             waiting: Arc::default(),
             deliver: Box::new(deliver),
@@ -202,8 +209,11 @@ impl Shared {
 
     fn run(&self, job: Job) -> Event {
         match job {
-            Job::Document(url) => {
-                Event::Document(self.client.fetch(&url, Kind::Document, None, false))
+            Job::Document { url, page } => {
+                let response = self
+                    .client
+                    .fetch(&url, Kind::Document, page.as_ref(), false);
+                Event::Document(response)
             }
             Job::Stylesheet { node, url, page } => {
                 let response = self
@@ -302,7 +312,10 @@ mod tests {
         };
         // As if all threads were busy.
         loader.0.queue().threads = MAX_THREADS;
-        loader.load(Job::Document(url.clone()));
+        loader.load(Job::Document {
+            url: url.clone(),
+            page: None,
+        });
         loader.load(Job::Stylesheet {
             node: Dom::DOCUMENT,
             url,
@@ -311,7 +324,7 @@ mod tests {
         loader.drop_stylesheets();
         assert!(matches!(
             loader.0.queue().jobs.make_contiguous(),
-            [Job::Document(_)]
+            [Job::Document { .. }]
         ));
     }
 }

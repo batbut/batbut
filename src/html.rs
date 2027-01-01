@@ -2,7 +2,9 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
+use std::collections::HashSet;
 use std::io::{self, Read};
+use std::time::{Duration, Instant};
 
 use html5ever::interface::{
     AppendNode, AppendText, ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink,
@@ -20,14 +22,21 @@ use crate::dom::{Dom, Element, NodeData, NodeId};
 /// parser opens unclosed formatting tags again in every paragraph, so a file of
 /// 50 KB could otherwise ask for gigabytes.
 const MAX_PARTS: usize = 2_000_000;
+/// Longest time for putting together a document, which also leaves out the rest. For
+/// many tags the parser goes through everything that is still open, so 1 MB of
+/// unclosed tags would otherwise take an hour. It needs a second for 8 MB of short
+/// paragraphs.
+const MAX_TIME: Duration = Duration::from_secs(10);
+/// How many tags or pieces of text to handle before looking at the clock.
+const TOKENS_PER_LOOK: u32 = 32;
 
 /// Parses a whole document. The input is read in pieces and treated as UTF-8;
 /// like in every browser, malformed HTML is repaired rather than rejected.
 pub fn parse(input: impl Read) -> io::Result<Dom> {
-    parse_up_to(MAX_PARTS, input)
+    parse_up_to(MAX_PARTS, MAX_TIME, input)
 }
 
-fn parse_up_to(max_parts: usize, mut input: impl Read) -> io::Result<Dom> {
+fn parse_up_to(max_parts: usize, max_time: Duration, mut input: impl Read) -> io::Result<Dom> {
     let options = TreeBuilderOpts {
         // There is no JavaScript yet, so <noscript> has to be shown.
         scripting_enabled: false,
@@ -36,6 +45,9 @@ fn parse_up_to(max_parts: usize, mut input: impl Read) -> io::Result<Dom> {
     let builder = Limited {
         builder: TreeBuilder::new(Sink::default(), options),
         max_parts,
+        deadline: Instant::now() + max_time,
+        tokens: Cell::new(0),
+        is_late: Cell::new(false),
     };
     let parser = Parser {
         tokenizer: Tokenizer::new(builder, Default::default()),
@@ -54,6 +66,9 @@ impl TendrilSink<UTF8> for Parser {
     type Output = Dom;
 
     fn process(&mut self, text: StrTendril) {
+        // The attributes of one tag can already take long, and do not get to the
+        // tree before the tag ends.
+        self.tokenizer.sink.look_at_clock();
         if self.tokenizer.sink.is_full() {
             return;
         }
@@ -66,20 +81,32 @@ impl TendrilSink<UTF8> for Parser {
 
     fn finish(self) -> Dom {
         self.tokenizer.end();
-        self.tokenizer.sink.builder.sink.finish()
+        let is_cut = self.tokenizer.sink.is_full();
+        let mut dom = self.tokenizer.sink.builder.sink.finish();
+        dom.is_cut = is_cut;
+        dom
     }
 }
 
-/// Builds the tree until the document has too many parts. One tag can add as many
-/// as there already are, so this looks at every one.
+/// Builds the tree until the document has too many parts or takes too much work.
+/// One tag can add as many parts as there already are, so this looks at every one.
 struct Limited {
     builder: TreeBuilder<NodeId, Sink>,
     max_parts: usize,
+    deadline: Instant,
+    tokens: Cell<u32>,
+    is_late: Cell<bool>,
 }
 
 impl Limited {
+    fn look_at_clock(&self) {
+        if Instant::now() > self.deadline {
+            self.is_late.set(true);
+        }
+    }
+
     fn is_full(&self) -> bool {
-        self.builder.sink.parts.get() >= self.max_parts
+        self.is_late.get() || self.builder.sink.parts.get() >= self.max_parts
     }
 }
 
@@ -89,6 +116,10 @@ impl TokenSink for Limited {
     fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<NodeId> {
         if self.is_full() && !matches!(token, Token::EOFToken) {
             return TokenSinkResult::Continue;
+        }
+        self.tokens.set(self.tokens.get().wrapping_add(1));
+        if self.tokens.get().is_multiple_of(TOKENS_PER_LOOK) {
+            self.look_at_clock();
         }
         self.builder.process_token(token, line)
     }
@@ -231,11 +262,15 @@ impl TreeSink for Sink {
     fn add_attrs_if_missing(&self, target: &NodeId, attributes: Vec<Attribute>) {
         let mut dom = self.dom.borrow_mut();
         if let NodeData::Element(element) = &mut dom.node_mut(*target).data {
-            for attribute in attributes {
-                if !element.attributes.iter().any(|a| a.name == attribute.name) {
-                    element.attributes.push(attribute);
-                }
-            }
+            let old = element.attributes.len();
+            // Comparing each with each would take forever if there are many.
+            let names: HashSet<_> = element.attributes.iter().map(|a| a.name.clone()).collect();
+            let is_new = |attribute: &Attribute| !names.contains(&attribute.name);
+            element
+                .attributes
+                .extend(attributes.into_iter().filter(is_new));
+            let added = element.attributes.len() - old;
+            self.parts.set(self.parts.get() + added);
         }
     }
 
@@ -253,6 +288,8 @@ impl TreeSink for Sink {
 
 #[cfg(test)]
 mod tests {
+    use html5ever::{local_name, ns};
+
     use super::*;
 
     /// Writes the tree as `name[child child]`, with text in quotes.
@@ -337,9 +374,59 @@ mod tests {
         let attributes: String = (0..3000).map(|i| format!(" a{i}")).collect();
         for open in [tags, format!("<b{attributes}>")] {
             let html = format!("<p>{open}{}", "<p>a".repeat(3000));
-            let parts = parts(&parse_up_to(100_000, html.as_bytes()).unwrap());
+            let parts = parts(&parse_up_to(100_000, MAX_TIME, html.as_bytes()).unwrap());
             assert!((100_000..110_000).contains(&parts), "{parts}");
         }
+    }
+
+    #[test]
+    fn unclosed_tags_do_not_keep_the_parser_busy() {
+        let different: String = (0..100_000).map(|i| format!("<b id={i}>")).collect();
+        for tags in [
+            "<div>".repeat(200_000),
+            "<a><div>".repeat(100_000),
+            different,
+        ] {
+            let start = Instant::now();
+            let html = format!("first{tags}");
+            let dom = parse_up_to(MAX_PARTS, Duration::from_millis(100), html.as_bytes());
+            let dom = dom.unwrap();
+            // Without the limit it would take minutes.
+            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(dom.is_cut && parts(&dom) > 10);
+        }
+        let attributes: String = (0..200_000).map(|i| format!(" a{i}")).collect();
+        // The second one adds to the first.
+        let html = format!("<html{attributes}>");
+        for html in [
+            format!("<p>first<p{attributes}>"),
+            html.clone() + &html.replace('a', "b"),
+        ] {
+            let start = Instant::now();
+            let dom = parse_up_to(MAX_PARTS, Duration::from_millis(100), html.as_bytes()).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(dom.is_cut);
+        }
+        let sink = Sink::default();
+        let attributes = |letter: char| -> Vec<_> {
+            let name = |i| QualName::new(None, ns!(), format!("{letter}{i}").into());
+            let attribute = |i| Attribute {
+                name: name(i),
+                value: "".into(),
+            };
+            (0..50_000).map(attribute).collect()
+        };
+        let name = QualName::new(None, ns!(html), local_name!("html"));
+        let root = sink.create(NodeData::Element(Element {
+            name,
+            attributes: attributes('a'),
+        }));
+        let start = Instant::now();
+        sink.add_attrs_if_missing(&root, attributes('b'));
+        sink.add_attrs_if_missing(&root, attributes('a'));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(sink.parts.get(), 100_001);
+        assert!(!parse(&b"<p>a"[..]).unwrap().is_cut);
     }
 
     #[test]

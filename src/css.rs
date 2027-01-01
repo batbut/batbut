@@ -23,12 +23,15 @@ pub(crate) type Result<T> = std::result::Result<T, ParseError<()>>;
 pub const MAX_PARTS: usize = 500_000;
 /// The same for a `style` attribute, which is not kept.
 const MAX_INLINE_PARTS: usize = 10_000;
+/// How deep blocks such as `@layer` and `@supports` can be inside each other.
+const MAX_DEPTH: u32 = 16;
 /// More fonts than this in one list are a mistake.
 const MAX_FAMILIES: usize = 100;
 
 #[derive(Debug)]
 pub struct Rule {
-    pub selectors: Vec<Selector>,
+    /// Shared with the rules inside of it.
+    pub selectors: Rc<Vec<Selector>>,
     pub declarations: Declarations,
 }
 
@@ -36,6 +39,9 @@ pub struct Rule {
 pub struct Declarations {
     pub normal: Vec<Declaration>,
     pub important: Vec<Declaration>,
+    /// Whether they are in an `@layer`. All others beat them, except for those that
+    /// are important, where it is the other way around.
+    pub is_layered: bool,
 }
 
 /// A longhand property with a value as written, before inheritance.
@@ -66,6 +72,14 @@ pub enum Declaration {
     /// `None` is `currentColor`.
     BorderColor(Side, Option<Color>),
     /// `None` is `auto`.
+    /// Whether it is taken out of the lines and blocks around it.
+    Position(bool),
+    /// Whether it floats to one side. It is not moved there yet.
+    Float(bool),
+    /// Whether flex boxes are below each other.
+    Column(bool),
+    /// Whether there is a margin of some size. The one from before stays.
+    UnclearMargin(Side, bool),
     Width(Option<Length>),
     /// `None` is `none`.
     MaxWidth(Option<Length>),
@@ -80,6 +94,9 @@ pub enum Declaration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Property {
     Display,
+    Position,
+    Float,
+    FlexDirection,
     Color,
     BackgroundColor,
     FontFamily,
@@ -137,6 +154,8 @@ pub enum Wide {
     Inherit,
     Initial,
     Unset,
+    /// As if the page had said nothing.
+    Revert,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +181,12 @@ pub enum Length {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
+    /// Like `Inline`, until they have a layout of their own.
+    InlineBlock,
+    InlineFlex,
+    /// Like `Block`, until tables, flex boxes and grids have a layout of their own.
+    TableCell,
+    Flex,
     Block,
     ListItem,
     Inline,
@@ -192,6 +217,8 @@ pub enum FontSize {
     Length(Length),
     /// Relative to the parent.
     Scale(f32),
+    /// Written in a way that is not supported, such as with `calc()`.
+    Unclear,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +249,7 @@ pub enum TextAlign {
 pub struct TextDecoration {
     pub underline: bool,
     pub line_through: bool,
+    pub overline: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -276,20 +304,56 @@ pub enum ListStyle {
 /// Once there is no room, all rules are invalid.
 pub fn parse_stylesheet(css: &str, room: &mut usize) -> Vec<Rule> {
     let mut input = Parser::new(css);
-    StyleSheetParser::new(&mut input, &mut RuleParser { room })
-        .filter_map(std::result::Result::ok)
-        .collect()
+    let parser = RuleParser {
+        room,
+        is_layered: false,
+        depth: 0,
+        parent: None,
+    };
+    rules(&mut input, parser)
+}
+
+fn rules(input: &mut Parser, mut parser: RuleParser) -> Vec<Rule> {
+    let items = StyleSheetParser::new(input, &mut parser).flatten();
+    let rules = items.map(|item| match item {
+        Item::Rules(rules) => rules,
+        Item::Declarations(..) => Vec::new(),
+    });
+    rules.flatten().collect()
 }
 
 /// Parses the contents of a `style` attribute.
 pub fn parse_declarations(css: &str) -> Declarations {
     let mut room = MAX_INLINE_PARTS;
-    declarations(&mut Parser::new(css), &mut room)
+    let mut parser = RuleParser {
+        room: &mut room,
+        is_layered: false,
+        // Only declarations can be in there.
+        depth: MAX_DEPTH,
+        parent: None,
+    };
+    body(&mut Parser::new(css), &mut parser).0
 }
 
-fn declarations(input: &mut Parser, room: &mut usize) -> Declarations {
-    let mut result = Declarations::default();
-    for (declarations, important) in RuleBodyParser::new(input, &mut BodyParser).flatten() {
+/// Parses what is between the braces of a rule: its declarations, and the rules
+/// inside of it.
+fn body(input: &mut Parser, parser: &mut RuleParser) -> (Declarations, Vec<Rule>) {
+    let mut result = Declarations {
+        is_layered: parser.is_layered,
+        ..Declarations::default()
+    };
+    let mut rules = Vec::new();
+    let mut items = RuleBodyParser::new(input, parser);
+    while let Some(item) = items.next() {
+        let (declarations, important) = match item {
+            Ok(Item::Declarations(declarations, important)) => (declarations, important),
+            Ok(Item::Rules(inside)) => {
+                rules.extend(inside);
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let room = &mut *items.parser.room;
         let parts: usize = declarations.iter().map(Declaration::parts).sum();
         if parts > *room {
             *room = 0;
@@ -302,20 +366,59 @@ fn declarations(input: &mut Parser, room: &mut usize) -> Declarations {
             result.normal.extend(declarations);
         }
     }
-    result
+    (result, rules)
+}
+
+/// Something in a stylesheet or a rule.
+enum Item {
+    /// What one written declaration expands to, and whether it is `!important`.
+    Declarations(Vec<Declaration>, bool),
+    Rules(Vec<Rule>),
 }
 
 struct RuleParser<'a> {
     room: &'a mut usize,
+    is_layered: bool,
+    depth: u32,
+    /// The selectors of the rule around this one.
+    parent: Option<Rc<Vec<Selector>>>,
+}
+
+impl RuleParser<'_> {
+    /// Parses what is inside of a block for `selectors`.
+    fn block(
+        &mut self,
+        selectors: Rc<Vec<Selector>>,
+        is_layered: bool,
+        input: &mut Parser,
+    ) -> Vec<Rule> {
+        let mut parser = RuleParser {
+            room: self.room,
+            is_layered,
+            depth: self.depth + 1,
+            parent: Some(selectors.clone()),
+        };
+        let (declarations, rules) = body(input, &mut parser);
+        let mut all = vec![Rule {
+            selectors,
+            declarations,
+        }];
+        all.extend(rules);
+        all
+    }
 }
 
 impl<'i> QualifiedRuleParser<'i> for RuleParser<'_> {
     type Prelude = Vec<Selector>;
-    type QualifiedRule = Rule;
+    type QualifiedRule = Item;
     type Error = ();
 
     fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<Vec<Selector>> {
-        selector::parse_list(input, self.room)
+        match &self.parent {
+            _ if self.depth >= MAX_DEPTH => unexpected(),
+            Some(parent) => selector::parse_nested_list(input, self.room, parent),
+            None => selector::parse_list(input, self.room),
+        }
     }
 
     fn parse_block(
@@ -323,28 +426,161 @@ impl<'i> QualifiedRuleParser<'i> for RuleParser<'_> {
         selectors: Vec<Selector>,
         _start: &ParserState,
         input: &mut Parser<'i>,
-    ) -> Result<Rule> {
-        Ok(Rule {
-            selectors,
-            declarations: declarations(input, self.room),
-        })
+    ) -> Result<Item> {
+        let rules = self.block(Rc::new(selectors), self.is_layered, input);
+        Ok(Item::Rules(rules))
     }
 }
 
-/// At-rules such as `@media` are not supported yet and skipped as a whole.
-impl AtRuleParser<'_> for RuleParser<'_> {
-    type Prelude = ();
-    type AtRule = Rule;
+/// Reads the rules in blocks that always apply. Those that depend on the size of the
+/// window are not supported yet and skipped as a whole, like all other at-rules.
+impl<'i> AtRuleParser<'i> for RuleParser<'_> {
+    /// Whether it is an `@layer`.
+    type Prelude = bool;
+    type AtRule = Item;
     type Error = ();
+
+    fn parse_prelude(&mut self, name: CowRcStr<'i>, input: &mut Parser<'i>) -> Result<bool> {
+        let (is_layer, applies) = match_ignore_ascii_case! { &name,
+            "layer" => {
+                selector::skip(input);
+                (true, true)
+            },
+            "media" => (false, is_for_screens(input)?),
+            "supports" => (false, is_supported(input, 0)?),
+            _ => (false, false),
+        };
+        match applies && self.depth < MAX_DEPTH {
+            true => Ok(is_layer),
+            false => unexpected(),
+        }
+    }
+
+    fn parse_block(
+        &mut self,
+        is_layer: bool,
+        _start: &ParserState,
+        input: &mut Parser<'i>,
+    ) -> Result<Item> {
+        let is_layered = self.is_layered || is_layer;
+        if let Some(parent) = self.parent.clone() {
+            // Each of these blocks is another rule for all of them.
+            let room = self.room.checked_sub(parent.len());
+            *self.room = room.unwrap_or(0);
+            if room.is_none() {
+                return unexpected();
+            }
+            return Ok(Item::Rules(self.block(parent, is_layered, input)));
+        }
+        let parser = RuleParser {
+            room: self.room,
+            is_layered,
+            depth: self.depth + 1,
+            parent: None,
+        };
+        Ok(Item::Rules(rules(input, parser)))
+    }
 }
 
-struct BodyParser;
+/// Whether a `media` attribute allows the use on all screens.
+pub fn applies_to_screens(media: &str) -> bool {
+    is_for_screens(&mut Parser::new(media)).unwrap_or(false)
+}
 
-/// The longhands that one written declaration expands to, and if it is `!important`.
-type Expanded = (Vec<Declaration>, bool);
+/// Whether a list of media queries has one for all screens, whatever their size.
+fn is_for_screens(input: &mut Parser) -> Result<bool> {
+    if input.is_exhausted() {
+        return Ok(true);
+    }
+    let queries = input.parse_comma_separated(|input| -> Result<bool> {
+        let word = |input: &mut Parser| input.expect_ident().map(|word| word.to_ascii_lowercase());
+        let mut kind = input.try_parse(word).unwrap_or_default();
+        let is_not = kind == "not";
+        if is_not || kind == "only" {
+            kind = input.try_parse(word).unwrap_or_default();
+        }
+        // Anything after that is a condition.
+        let is_all = input.is_exhausted();
+        selector::skip(input);
+        Ok(is_all
+            && match &*kind {
+                "all" | "screen" => !is_not,
+                "print" | "speech" => is_not,
+                _ => false,
+            })
+    })?;
+    Ok(queries.contains(&true))
+}
 
-impl<'i> DeclarationParser<'i> for BodyParser {
-    type Declaration = Expanded;
+/// Whether browsers that people use know what an `@supports` asks for. Most pages
+/// ask before they use something that is not new anymore, so what does not work here
+/// is skipped one by one.
+fn is_supported(input: &mut Parser, depth: u32) -> Result<bool> {
+    let is_not = input.try_parse(|input| input.expect_ident_matching("not"));
+    let mut result = is_part_supported(input, depth)? != is_not.is_ok();
+    while let Ok(word) = input.try_parse(|input| input.expect_ident().cloned()) {
+        let next = is_part_supported(input, depth)?;
+        result = match_ignore_ascii_case! { &word,
+            "and" => result && next,
+            "or" => result || next,
+            _ => return unexpected(),
+        };
+    }
+    input.expect_exhausted()?;
+    Ok(result)
+}
+
+fn is_part_supported(input: &mut Parser, depth: u32) -> Result<bool> {
+    if depth >= MAX_DEPTH {
+        return unexpected();
+    }
+    match input.next()?.clone() {
+        Token::ParenthesisBlock => input.parse_nested_block(|input| {
+            let declaration = input.try_parse(|input| -> Result<bool> {
+                let name = input.expect_ident()?.to_ascii_lowercase();
+                input.expect_colon()?;
+                let value = input.try_parse(|input| input.expect_ident().cloned());
+                let value = value.map_or(String::new(), |value| value.to_ascii_lowercase());
+                let others = ["-moz-", "-ms-", "-o-", "-apple-", "-webkit-touch-callout"];
+                let is_other = |text: &str| others.iter().any(|other| text.starts_with(other));
+                Ok(!is_other(&name) && !is_other(&value))
+            });
+            match declaration {
+                Ok(is_known) => {
+                    selector::skip(input);
+                    Ok(is_known)
+                }
+                Err(_) => is_supported(input, depth + 1),
+            }
+        }),
+        Token::Function(name) => input.parse_nested_block(|input| {
+            let is_selector = name.eq_ignore_ascii_case("selector");
+            let list = input.try_parse(|input| selector::parse_list(input, &mut 100));
+            selector::skip(input);
+            Ok(is_selector && list.is_ok())
+        }),
+        _ => unexpected(),
+    }
+}
+
+impl Display {
+    /// Whether it starts on a line of its own.
+    pub fn is_block(self) -> bool {
+        !self.is_inline() && self != Self::None
+    }
+
+    pub fn is_inline(self) -> bool {
+        matches!(self, Self::Inline | Self::InlineBlock | Self::InlineFlex)
+    }
+
+    /// Whether what is inside of it are boxes next to each other.
+    pub fn is_flex(self) -> bool {
+        matches!(self, Self::Flex | Self::InlineFlex)
+    }
+}
+
+impl<'i> DeclarationParser<'i> for RuleParser<'_> {
+    type Declaration = Item;
     type Error = ();
 
     fn parse_value(
@@ -352,33 +588,21 @@ impl<'i> DeclarationParser<'i> for BodyParser {
         name: CowRcStr<'i>,
         input: &mut Parser<'i>,
         _start: &ParserState,
-    ) -> Result<Expanded> {
+    ) -> Result<Item> {
         let mut declarations = Vec::new();
         parse_property(&name.to_ascii_lowercase(), input, &mut declarations)?;
         let important = input.try_parse(parse_important).is_ok();
-        Ok((declarations, important))
+        Ok(Item::Declarations(declarations, important))
     }
 }
 
-impl AtRuleParser<'_> for BodyParser {
-    type Prelude = ();
-    type AtRule = Expanded;
-    type Error = ();
-}
-
-impl QualifiedRuleParser<'_> for BodyParser {
-    type Prelude = ();
-    type QualifiedRule = Expanded;
-    type Error = ();
-}
-
-impl RuleBodyItemParser<'_, Expanded, ()> for BodyParser {
+impl RuleBodyItemParser<'_, Item, ()> for RuleParser<'_> {
     fn parse_declarations(&self) -> bool {
         true
     }
 
     fn parse_qualified(&self) -> bool {
-        false
+        self.parent.is_some()
     }
 }
 
@@ -437,6 +661,9 @@ fn longhands(name: &str) -> Vec<Property> {
         "vertical-align" => vec![P::VerticalAlign],
         "white-space" => vec![P::WhiteSpace],
         "list-style" | "list-style-type" => vec![P::ListStyle],
+        "position" => vec![P::Position],
+        "float" => vec![P::Float],
+        "flex-direction" | "flex-flow" => vec![P::FlexDirection],
         "width" => vec![P::Width],
         "max-width" => vec![P::MaxWidth],
         "height" => vec![P::Height],
@@ -494,6 +721,8 @@ fn parse_property(name: &str, input: &mut Parser, out: &mut Vec<Declaration>) ->
         ("inherit", Wide::Inherit),
         ("initial", Wide::Initial),
         ("unset", Wide::Unset),
+        ("revert", Wide::Revert),
+        ("revert-layer", Wide::Revert),
     ];
     if let Ok(wide) = input.try_parse(|input| keyword(input, &wide)) {
         out.extend(properties.iter().map(|&p| Declaration::Wide(p, wide)));
@@ -580,11 +809,17 @@ fn longhand(property: Property, input: &mut Parser) -> Result<Declaration> {
             ],
         )?),
         Property::ListStyle => Declaration::ListStyle(list_style(input)?),
-        Property::Margin(side) => Declaration::Margin(side, length_or(input, "auto", length)?),
+        Property::Margin(side) => match input.try_parse(|input| length_or(input, "auto", length)) {
+            Ok(length) => Declaration::Margin(side, length),
+            Err(_) => Declaration::UnclearMargin(side, unclear_margin(input)?),
+        },
         Property::Padding(side) => Declaration::Padding(side, positive_length(input)?),
         Property::BorderWidth(side) => Declaration::BorderWidth(side, border_width(input)?),
         Property::BorderStyle(side) => Declaration::BorderStyle(side, border_style(input)?),
         Property::BorderColor(side) => Declaration::BorderColor(side, color(input)?),
+        Property::Position => Declaration::Position(position(input)?),
+        Property::Float => Declaration::Float(float(input)?),
+        Property::FlexDirection => Declaration::Column(flex_direction(input)?),
         Property::Width => Declaration::Width(length_or(input, "auto", positive_length)?),
         Property::MaxWidth => Declaration::MaxWidth(length_or(input, "none", positive_length)?),
         Property::Height => Declaration::Height(length_or(input, "auto", positive_length)?),
@@ -665,16 +900,66 @@ fn vertical_align(input: &mut Parser) -> Result<VerticalAlign> {
 }
 
 fn display(input: &mut Parser) -> Result<Display> {
-    let ident = input.expect_ident()?;
-    Ok(match_ignore_ascii_case! { ident,
+    let first = input.expect_ident()?.clone();
+    // The long way to write most of them, as in `inline flow-root`.
+    if let Ok(inside) = input.try_parse(|input| input.expect_ident().cloned()) {
+        let is_inline = first.eq_ignore_ascii_case("inline");
+        if !is_inline && !first.eq_ignore_ascii_case("block") {
+            return unexpected();
+        }
+        return Ok(match_ignore_ascii_case! { &inside,
+            "flow" => if is_inline { Display::Inline } else { Display::Block },
+            "flow-root" | "table" => if is_inline { Display::InlineBlock } else { Display::Block },
+            "flex" | "grid" => if is_inline { Display::InlineFlex } else { Display::Flex },
+            _ => return unexpected(),
+        });
+    }
+    Ok(match_ignore_ascii_case! { &first,
         "none" => Display::None,
         "list-item" => Display::ListItem,
-        "inline" | "inline-block" | "inline-flex" | "inline-grid" | "inline-table" | "contents"
-            => Display::Inline,
+        "inline" | "contents" => Display::Inline,
+        "inline-block" | "inline-table" => Display::InlineBlock,
+        "inline-flex" | "inline-grid" | "-webkit-inline-flex" | "-webkit-inline-box" => {
+            Display::InlineFlex
+        },
         // Flex, grid and table boxes are stacked until they have a layout of their own.
-        "block" | "flow-root" | "flex" | "grid" | "table" | "table-row" | "table-cell"
-        | "table-caption" | "table-row-group" | "table-header-group" | "table-footer-group"
-            => Display::Block,
+        "flex" | "grid" | "-webkit-flex" | "-webkit-box" => Display::Flex,
+        "block" | "flow-root" | "table" | "table-row" | "table-caption"
+        | "table-row-group" | "table-header-group" | "table-footer-group" => Display::Block,
+        "table-cell" => Display::TableCell,
+        _ => return unexpected(),
+    })
+}
+
+/// Whether the element leaves its place to the others. Elements are not moved yet.
+fn position(input: &mut Parser) -> Result<bool> {
+    let ident = input.expect_ident()?;
+    Ok(match_ignore_ascii_case! { ident,
+        "absolute" | "fixed" => true,
+        "static" | "relative" | "sticky" => false,
+        _ => return unexpected(),
+    })
+}
+
+fn flex_direction(input: &mut Parser) -> Result<bool> {
+    let mut is_column = false;
+    let mut any = false;
+    while let Ok(ident) = input.try_parse(|input| input.expect_ident().cloned()) {
+        match_ignore_ascii_case! { &ident,
+            "column" | "column-reverse" => is_column = true,
+            "row" | "row-reverse" | "wrap" | "nowrap" | "wrap-reverse" => {},
+            _ => return unexpected(),
+        }
+        any = true;
+    }
+    if any { Ok(is_column) } else { unexpected() }
+}
+
+fn float(input: &mut Parser) -> Result<bool> {
+    let ident = input.expect_ident()?;
+    Ok(match_ignore_ascii_case! { ident,
+        "left" | "right" | "inline-start" | "inline-end" => true,
+        "none" => false,
         _ => return unexpected(),
     })
 }
@@ -768,7 +1053,12 @@ fn background(input: &mut Parser) -> Option<Color> {
             continue;
         }
         let start = input.state();
-        if matches!(input.next(), Err(_) | Ok(Token::Delim('!'))) {
+        // A block is never part of a value. What comes after it is not read, because
+        // that would happen again for every rule in there.
+        if matches!(
+            input.next(),
+            Err(_) | Ok(Token::Delim('!') | Token::CurlyBracketBlock)
+        ) {
             input.reset(&start);
             return result;
         }
@@ -811,12 +1101,7 @@ fn font(input: &mut Parser, out: &mut Vec<Declaration>) -> Result<()> {
 }
 
 fn font_family(input: &mut Parser) -> Result<Rc<[FontFamily]>> {
-    let mut count = 0;
-    let families = input.parse_comma_separated(|input| -> Result<FontFamily> {
-        count += 1;
-        if count > MAX_FAMILIES {
-            return unexpected();
-        }
+    let family = |input: &mut Parser| -> Result<FontFamily> {
         if let Ok(name) = input.try_parse(Parser::expect_string_cloned) {
             return Ok(FontFamily::Named((&*name).into()));
         }
@@ -831,7 +1116,15 @@ fn font_family(input: &mut Parser) -> Result<Rc<[FontFamily]>> {
             "monospace" | "ui-monospace" => FontFamily::Monospace,
             _ => FontFamily::Named((&*name).into()),
         })
-    })?;
+    };
+    // `parse_comma_separated` reads on after a mistake, like `background` would.
+    let mut families = vec![family(input)?];
+    while input.try_parse(Parser::expect_comma).is_ok() {
+        if families.len() == MAX_FAMILIES {
+            return unexpected();
+        }
+        families.push(family(input)?);
+    }
     Ok(families.into())
 }
 
@@ -852,7 +1145,40 @@ fn font_size(input: &mut Parser) -> Result<FontSize> {
     if let Ok(size) = input.try_parse(|input| keyword(input, &keywords)) {
         return Ok(size);
     }
-    positive_length(input).map(FontSize::Length)
+    if let Ok(length) = input.try_parse(positive_length) {
+        return Ok(FontSize::Length(length));
+    }
+    match input.next()? {
+        Token::Dimension { value, .. } if *value > 0.0 => Ok(FontSize::Unclear),
+        Token::Function(_) => {
+            input.parse_nested_block(|input| {
+                selector::skip(input);
+                Ok(())
+            })?;
+            Ok(FontSize::Unclear)
+        }
+        _ => unexpected(),
+    }
+}
+
+/// A margin in a way that is not supported, such as with `var()`. Returns whether
+/// there probably is one: some only pull things closer together.
+fn unclear_margin(input: &mut Parser) -> Result<bool> {
+    let Token::Function(_) = input.next()? else {
+        return unexpected();
+    };
+    input.parse_nested_block(|input| {
+        let mut is_positive = true;
+        while let Ok(token) = input.next() {
+            is_positive &= !matches!(
+                token,
+                Token::Delim('-')
+                    | Token::Number { value: ..0.0, .. }
+                    | Token::Dimension { value: ..0.0, .. }
+            );
+        }
+        Ok(is_positive)
+    })
 }
 
 fn font_style(input: &mut Parser) -> Result<bool> {
@@ -902,7 +1228,8 @@ fn text_decoration(input: &mut Parser) -> Result<TextDecoration> {
             match_ignore_ascii_case! { ident,
                 "underline" => result.underline = true,
                 "line-through" => result.line_through = true,
-                "none" | "overline" | "blink" | "solid" | "double" | "dotted" | "dashed" | "wavy"
+                "overline" => result.overline = true,
+                "none" | "blink" | "solid" | "double" | "dotted" | "dashed" | "wavy"
                 | "auto" | "from-font" => {},
                 _ => return unexpected(),
             }

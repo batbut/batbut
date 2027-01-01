@@ -583,8 +583,8 @@ impl<'a> Flow<'a> {
         }
         match style.display {
             Display::None => false,
-            Display::Inline => true,
-            Display::Block | Display::ListItem => {
+            display if display.is_inline() => true,
+            _ => {
                 self.open_block(node, element, style, None);
                 true
             }
@@ -600,7 +600,7 @@ impl<'a> Flow<'a> {
             return; // Only there to see who reads the page.
         }
 
-        let is_block = style.display != Display::Inline;
+        let is_block = style.display.is_block();
         let text = element.attribute(&local_name!("alt")).unwrap_or_default();
         let text = &text[..text.floor_char_boundary(MAX_PIECE)];
         let content = 1 + text.len() as u32;
@@ -1276,8 +1276,9 @@ impl Layout {
         let TextDecoration {
             underline,
             line_through,
+            overline,
         } = style.text_decoration;
-        if background.is_none() && !underline && !line_through {
+        if background.is_none() && !underline && !line_through && !overline {
             return;
         }
         // The space at which a line was wrapped is not visible.
@@ -1314,6 +1315,9 @@ impl Layout {
         }
         if line_through {
             add(-0.28, 0.06, style.color);
+        }
+        if overline {
+            add(-0.9, 0.06, style.color);
         }
     }
 }
@@ -1426,7 +1430,7 @@ fn image_attributes(image: &InlineImage) -> Attrs<'static> {
 }
 
 /// The text next to a list item, if any.
-fn marker(style: ListStyle, ordinal: i32) -> Option<String> {
+pub(crate) fn marker(style: ListStyle, ordinal: i32) -> Option<String> {
     let number = match style {
         ListStyle::None => return None,
         ListStyle::Disc => return Some("•".into()),

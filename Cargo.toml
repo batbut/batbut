@@ -13,6 +13,11 @@ lto = true
 codegen-units = 1
 strip = true
 
+# Version 1.0.0 only checks for capitals in names with other characters than ASCII, and
+# panics because of them. Release builds leave that out.
+[profile.dev.package.idna_adapter]
+debug-assertions = false
+
 [dependencies]
 cosmic-text = "0.19.0"
 cssparser = "0.38.0"
@@ -27,6 +32,7 @@ png = "0.18.1"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 softbuffer = "0.4.8"
 unicode-script = "0.5.8"
+unicode-width = { version = "0.2.3", default-features = false }
 ureq = { version = "3.6.1", default-features = false, features = ["gzip", "platform-verifier", "rustls-no-provider"] }
 # Cargo.lock keeps `idna_adapter` at 1.0.0, which leaves out a large Unicode
 # table. Domain names with other characters than ASCII have to be in Punycode.

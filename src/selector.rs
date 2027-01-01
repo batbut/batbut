@@ -1,9 +1,10 @@
 //! Parses CSS selectors and matches them against the document.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use cssparser::{ParseError, Parser, Token, match_ignore_ascii_case, parse_nth};
-use html5ever::{LocalName, QualName, local_name};
+use html5ever::{LocalName, QualName, local_name, ns};
 
 use crate::css::Result;
 use crate::dom::{Dom, Element, NodeData, NodeId};
@@ -26,6 +27,11 @@ pub struct Selector {
     pub specificity: u32,
     /// How deep matching can go, with the selectors inside this one.
     depth: u32,
+    /// Whether there is anything in it that batbut cannot tell, see [`Part::Unsure`].
+    is_unsure: bool,
+    /// Whether it is for something that cannot be on a page that was just opened,
+    /// such as what the mouse points to.
+    pub is_never: bool,
 }
 
 /// Conditions on a single element, such as `a.external`.
@@ -49,18 +55,45 @@ enum Part {
     Tag(LocalName),
     Id(Box<str>),
     Class(Box<str>),
-    Attribute(LocalName, AttributeTest, Box<str>),
+    Attribute {
+        name: LocalName,
+        test: AttributeTest,
+        value: Box<str>,
+        ignore_case: bool,
+    },
     Root,
     Empty,
     Link,
+    /// Not a custom element.
+    Defined,
+    State(State),
     Nth(Nth),
     Only {
         of_type: bool,
     },
     Is(Vec<Selector>),
+    /// `&`, which is like `:is()` with the selectors of the rule around this one.
+    Parent(Rc<Vec<Selector>>),
     Not(Vec<Selector>),
     /// Valid, but never true here: pseudo-elements and states like `:hover`.
     Never,
+    /// Valid, but batbut cannot tell, so it does not match. Inside `:not()` that
+    /// would hide things that are there to be seen, so such rules are left out.
+    Unsure,
+}
+
+/// What an element is like before anyone has used the page.
+#[derive(Clone, Copy, Debug)]
+enum State {
+    Open,
+    Checked,
+    Disabled,
+    Enabled,
+    Required,
+    Optional,
+    PlaceholderShown,
+    /// It is what the address points to.
+    Target,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,20 +134,106 @@ pub enum Key<'a> {
     Any,
 }
 
+/// What selectors are parsed in.
+struct Scope<'a> {
+    /// How many conditions there can still be.
+    room: &'a mut usize,
+    /// What `&` stands for, in a rule inside of another one.
+    parent: Option<&'a Rc<Vec<Selector>>>,
+    has_parent: bool,
+}
+
+impl Scope<'_> {
+    /// Takes `parts` from the room that is left. All parents are looked at each time
+    /// that a rule refers to them.
+    fn pay(&mut self, parts: usize) -> Result<()> {
+        let room = self.room.checked_sub(parts);
+        *self.room = room.unwrap_or(0);
+        room.map(|_| ()).ok_or_else(ParseError::unexpected_token)
+    }
+}
+
 /// Parses selectors with at most `room` conditions, and lowers that by how many
 /// there are.
 pub fn parse_list(input: &mut Parser, room: &mut usize) -> Result<Vec<Selector>> {
-    input.parse_comma_separated(|input| parse_selector(input, room))
+    let mut scope = Scope {
+        room,
+        parent: None,
+        has_parent: false,
+    };
+    parse_all(input, &mut scope)
 }
 
-fn parse_selector(input: &mut Parser, room: &mut usize) -> Result<Selector> {
+/// The same for a rule inside of one for `parent`. What does not say where that is,
+/// is somewhere inside of it.
+pub fn parse_nested_list(
+    input: &mut Parser,
+    room: &mut usize,
+    parent: &Rc<Vec<Selector>>,
+) -> Result<Vec<Selector>> {
+    let mut scope = Scope {
+        room,
+        parent: Some(parent),
+        has_parent: false,
+    };
+    input.parse_comma_separated(|input| {
+        scope.has_parent = false;
+        parse_selector(input, &mut scope, true)
+    })
+}
+
+fn parse_all(input: &mut Parser, scope: &mut Scope) -> Result<Vec<Selector>> {
+    input.parse_comma_separated(|input| parse_selector(input, scope, false))
+}
+
+/// Like [`parse_list`], but goes on with the others if it does not know a selector.
+fn parse_known(input: &mut Parser, scope: &mut Scope) -> Result<Vec<Selector>> {
+    input.parse_comma_separated(|input| {
+        let known = input.try_parse(|input| -> Result<Selector> {
+            let selector = parse_selector(input, scope, false)?;
+            input.expect_exhausted()?;
+            Ok(selector)
+        });
+        Ok(known.unwrap_or_else(|_: ParseError<()>| {
+            skip(input);
+            Selector {
+                compounds: vec![Compound {
+                    parts: vec![Part::Unsure],
+                    combinator: None,
+                }],
+                specificity: 0,
+                depth: 1,
+                is_unsure: true,
+                is_never: false,
+            }
+        }))
+    })
+}
+
+pub(crate) fn skip(input: &mut Parser) {
+    while input.next().is_ok() {}
+}
+
+fn parse_selector(input: &mut Parser, scope: &mut Scope, is_nested: bool) -> Result<Selector> {
     // Most have only one, so more room than that would be a waste.
     let mut compounds: Vec<Compound> = Vec::with_capacity(1);
     let mut combinator = None;
+    let mut leads = false;
+    if let Some(parent) = scope.parent.filter(|_| is_nested) {
+        scope.pay(parent.len())?;
+        input.skip_whitespace();
+        let explicit = input.try_parse(parse_combinator).ok();
+        leads = explicit.is_some();
+        combinator = Some(explicit.unwrap_or(Combinator::Descendant));
+        compounds.push(Compound {
+            parts: vec![Part::Parent(parent.clone())],
+            combinator: None,
+        });
+    }
     loop {
         input.skip_whitespace();
         compounds.push(Compound {
-            parts: parse_compound(input, room)?,
+            parts: parse_compound(input, scope)?,
             combinator,
         });
         if compounds.len() > MAX_DEPTH {
@@ -127,17 +246,18 @@ fn parse_selector(input: &mut Parser, room: &mut usize) -> Result<Selector> {
         if input.is_exhausted() {
             break;
         }
-        let explicit = input.try_parse(|input| match input.next()? {
-            Token::Delim('>') => Ok(Combinator::Child),
-            Token::Delim('+') => Ok(Combinator::NextSibling),
-            Token::Delim('~') => Ok(Combinator::LaterSibling),
-            _ => Err(ParseError::<()>::unexpected_token()),
-        });
+        let explicit = input.try_parse(parse_combinator);
         combinator = Some(match explicit {
             Ok(combinator) => combinator,
             Err(_) if space => Combinator::Descendant,
             Err(error) => return Err(error),
         });
+    }
+
+    if is_nested && scope.has_parent && !leads {
+        // It says itself where the parent is.
+        compounds.remove(0);
+        compounds[0].combinator = None;
     }
 
     let parts = || compounds.iter().flat_map(|compound| &compound.parts);
@@ -147,15 +267,27 @@ fn parse_selector(input: &mut Parser, room: &mut usize) -> Result<Selector> {
     if depth > MAX_DEPTH as u32 {
         return Err(ParseError::unexpected_token());
     }
+    let is_unsure = parts().any(|part| match part {
+        Part::Unsure => true,
+        Part::Is(_) | Part::Parent(_) => part.selectors().iter().any(|inner| inner.is_unsure),
+        _ => false,
+    });
+    let is_never = parts().any(|part| match part {
+        Part::Never => true,
+        Part::Parent(list) => list.iter().all(|parent| parent.is_never),
+        _ => false,
+    });
     compounds.reverse();
     Ok(Selector {
         compounds,
         specificity,
         depth,
+        is_unsure,
+        is_never,
     })
 }
 
-fn parse_compound(input: &mut Parser, room: &mut usize) -> Result<Vec<Part>> {
+fn parse_compound(input: &mut Parser, scope: &mut Scope) -> Result<Vec<Part>> {
     let mut parts = Vec::with_capacity(1);
     let mut any = false;
     loop {
@@ -175,13 +307,24 @@ fn parse_compound(input: &mut Parser, room: &mut usize) -> Result<Vec<Part>> {
                 _ => return Err(ParseError::unexpected_token()),
             },
             Token::SquareBracketBlock => parts.push(input.parse_nested_block(parse_attribute)?),
-            Token::Colon => parts.push(parse_pseudo(input, room)?),
+            Token::Colon => parts.push(parse_pseudo(input, scope)?),
+            Token::Delim('&') => {
+                scope.has_parent = true;
+                parts.push(match scope.parent {
+                    Some(parent) => {
+                        scope.pay(parent.len())?;
+                        Part::Parent(parent.clone())
+                    }
+                    None => Part::Root,
+                });
+            }
             _ => {
                 input.reset(&start);
                 break;
             }
         }
-        *room = room
+        *scope.room = scope
+            .room
             .checked_sub(1)
             .ok_or_else(ParseError::unexpected_token)?;
         any = true;
@@ -196,7 +339,12 @@ fn parse_compound(input: &mut Parser, room: &mut usize) -> Result<Vec<Part>> {
 fn parse_attribute(input: &mut Parser) -> Result<Part> {
     let name = LocalName::from(input.expect_ident()?.to_ascii_lowercase());
     if input.is_exhausted() {
-        return Ok(Part::Attribute(name, AttributeTest::Exists, "".into()));
+        return Ok(Part::Attribute {
+            name,
+            test: AttributeTest::Exists,
+            value: "".into(),
+            ignore_case: false,
+        });
     }
     let test = match input.next()? {
         Token::Delim('=') => AttributeTest::Equals,
@@ -207,12 +355,26 @@ fn parse_attribute(input: &mut Parser) -> Result<Part> {
         Token::SubstringMatch => AttributeTest::Substring,
         _ => return Err(ParseError::unexpected_token()),
     };
-    let value = (&**input.expect_ident_or_string()?).into();
-    Ok(Part::Attribute(name, test, value))
+    let mut value: Box<str> = (&**input.expect_ident_or_string()?).into();
+    let flag = input.try_parse(|input| input.expect_ident().cloned());
+    let ignore_case = match flag.as_deref() {
+        Ok("i" | "I") => true,
+        Ok("s" | "S") | Err(_) => false,
+        Ok(_) => return Err(ParseError::unexpected_token()),
+    };
+    if ignore_case {
+        value.make_ascii_lowercase();
+    }
+    Ok(Part::Attribute {
+        name,
+        test,
+        value,
+        ignore_case,
+    })
 }
 
 /// Parses what follows the first colon.
-fn parse_pseudo(input: &mut Parser, room: &mut usize) -> Result<Part> {
+fn parse_pseudo(input: &mut Parser, scope: &mut Scope) -> Result<Part> {
     let nth = |step, offset, from_end, of_type| {
         Part::Nth(Nth {
             step,
@@ -225,21 +387,38 @@ fn parse_pseudo(input: &mut Parser, room: &mut usize) -> Result<Part> {
         // A pseudo-element, such as `::before`.
         Token::Colon => match input.next_including_whitespace()? {
             Token::Ident(_) => Ok(Part::Never),
+            Token::Function(_) => input.parse_nested_block(|input| {
+                skip(input);
+                Ok(Part::Never)
+            }),
             _ => Err(ParseError::unexpected_token()),
         },
         Token::Ident(name) => Ok(match_ignore_ascii_case! { &name,
-            "root" => Part::Root,
+            "root" | "scope" => Part::Root,
             "empty" => Part::Empty,
-            "link" | "any-link" => Part::Link,
+            "link" | "any-link" | "-webkit-any-link" => Part::Link,
             "first-child" => nth(0, 1, false, false),
             "last-child" => nth(0, 1, true, false),
             "first-of-type" => nth(0, 1, false, true),
             "last-of-type" => nth(0, 1, true, true),
             "only-child" => Part::Only { of_type: false },
             "only-of-type" => Part::Only { of_type: true },
-            "hover" | "active" | "focus" | "focus-within" | "focus-visible" | "visited" | "target"
-            | "checked" | "disabled" | "enabled" | "before" | "after" | "first-line"
-            | "first-letter" => Part::Never,
+            "defined" => Part::Defined,
+            "open" => Part::State(State::Open),
+            "checked" => Part::State(State::Checked),
+            "disabled" => Part::State(State::Disabled),
+            "enabled" => Part::State(State::Enabled),
+            "required" => Part::State(State::Required),
+            "optional" => Part::State(State::Optional),
+            "placeholder-shown" => Part::State(State::PlaceholderShown),
+            "target" => Part::State(State::Target),
+            // What nobody has done or can do here.
+            "hover" | "active" | "focus" | "focus-within" | "focus-visible" | "visited"
+            | "target-within" | "before" | "after" | "first-line" | "first-letter" | "autofill"
+            | "-webkit-autofill" | "fullscreen" | "modal" | "popover-open" | "picture-in-picture"
+            | "playing" | "user-valid" | "user-invalid" | "host" => Part::Never,
+            "blank" | "default" | "in-range" | "indeterminate" | "invalid" | "local-link" | "muted"
+            | "out-of-range" | "paused" | "read-only" | "read-write" | "valid" => Part::Unsure,
             _ => return Err(ParseError::unexpected_token()),
         }),
         Token::Function(name) => input.parse_nested_block(|input| {
@@ -248,15 +427,34 @@ fn parse_pseudo(input: &mut Parser, room: &mut usize) -> Result<Part> {
                 "nth-last-child" => (true, false),
                 "nth-of-type" => (false, true),
                 "nth-last-of-type" => (true, true),
-                "is" => return parse_list(input, room).map(Part::Is),
-                "where" => return parse_list(input, room).map(|mut list| {
+                // These go on without the selectors that they do not know.
+                "is" | "-webkit-any" | "matches" => return parse_known(input, scope).map(Part::Is),
+                "where" => {
+                    let mut list = parse_known(input, scope)?;
                     list.iter_mut().for_each(|selector| selector.specificity = 0);
-                    Part::Is(list)
-                }),
-                "not" => return parse_list(input, room).map(Part::Not),
+                    return Ok(Part::Is(list));
+                },
+                "not" => {
+                    let list = parse_all(input, scope)?;
+                    if list.iter().any(|selector| selector.is_unsure) {
+                        return Err(ParseError::unexpected_token());
+                    }
+                    return Ok(Part::Not(list));
+                },
+                "has" | "lang" | "dir" | "state" => {
+                    skip(input);
+                    return Ok(Part::Unsure);
+                },
                 _ => return Err(ParseError::unexpected_token()),
             };
             let (step, offset) = parse_nth(input)?;
+            if input
+                .try_parse(|input| input.expect_ident_matching("of"))
+                .is_ok()
+            {
+                skip(input);
+                return Ok(Part::Unsure);
+            }
             Ok(nth(step, offset, from_end, of_type))
         }),
         _ => Err(ParseError::unexpected_token()),
@@ -273,6 +471,15 @@ fn add_specificity(a: u32, b: u32) -> u32 {
         .iter()
         .map(|unit| ((a / unit % 1024) + (b / unit % 1024)).min(1023) * unit)
         .sum()
+}
+
+fn parse_combinator(input: &mut Parser) -> Result<Combinator> {
+    Ok(match input.next()? {
+        Token::Delim('>') => Combinator::Child,
+        Token::Delim('+') => Combinator::NextSibling,
+        Token::Delim('~') => Combinator::LaterSibling,
+        _ => return Err(ParseError::unexpected_token()),
+    })
 }
 
 impl Selector {
@@ -292,6 +499,13 @@ impl Selector {
         .or_else(|| {
             find(|part| match part {
                 Part::Tag(tag) => Some(Key::Tag(tag)),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            // Saves trying rules inside of others on every element.
+            find(|part| match part {
+                Part::Parent(list) if list.len() == 1 => Some(list[0].key()),
                 _ => None,
             })
         })
@@ -458,7 +672,8 @@ impl Part {
         match self {
             Self::Id(_) => ID,
             Self::Tag(_) => TAG,
-            Self::Is(list) | Self::Not(list) => {
+            Self::Is(_) | Self::Not(_) | Self::Parent(_) => {
+                let list = self.selectors();
                 list.iter().map(|s| s.specificity).max().unwrap_or(0)
             }
             _ => CLASS,
@@ -469,6 +684,7 @@ impl Part {
     fn selectors(&self) -> &[Selector] {
         match self {
             Self::Is(list) | Self::Not(list) => list,
+            Self::Parent(list) => list,
             _ => &[],
         }
     }
@@ -484,11 +700,29 @@ impl Part {
             Self::Class(class) => matcher
                 .attribute(element, &local_name!("class"))
                 .is_some_and(|value| AttributeTest::Word.matches(value, class)),
-            Self::Attribute(name, test, expected) => matcher
-                .attribute(element, name)
-                .is_some_and(|value| test.matches(value, expected)),
+            Self::Attribute {
+                name,
+                test,
+                value: expected,
+                ignore_case,
+            } => matcher.attribute(element, name).is_some_and(|value| {
+                if *ignore_case {
+                    test.matches(&value.to_ascii_lowercase(), expected)
+                } else {
+                    test.matches(value, expected)
+                }
+            }),
             Self::Root => dom.node(node).parent == Some(Dom::DOCUMENT),
-            Self::Empty => dom.node(node).first_child.is_none(),
+            Self::Empty => {
+                let mut child = dom.node(node).first_child;
+                while let Some(id) = child
+                    && matches!(dom.node(id).data, NodeData::Comment)
+                {
+                    matcher.work(1);
+                    child = dom.node(id).next_sibling;
+                }
+                child.is_none()
+            }
             Self::Link => {
                 element.name.local == local_name!("a")
                     && matcher.attribute(element, &local_name!("href")).is_some()
@@ -499,7 +733,83 @@ impl Part {
                 .all(|from_end| matcher.position(node, from_end, of_type) == 1),
             Self::Is(list) => list.iter().any(|selector| selector.matches(matcher, node)),
             Self::Not(list) => !list.iter().any(|selector| selector.matches(matcher, node)),
-            Self::Never => false,
+            // Only scripts can define others.
+            Self::Defined => element.name.ns != ns!(html) || !element.name.local.contains('-'),
+            // Each level of rules can have a list, and all of them are tried.
+            Self::Parent(list) => list
+                .iter()
+                .any(|selector| !matcher.is_exhausted() && selector.matches(matcher, node)),
+            Self::State(state) => state.matches(matcher, node, element),
+            Self::Never | Self::Unsure => false,
+        }
+    }
+}
+
+impl State {
+    fn matches<'a>(self, matcher: &mut Matcher<'a>, node: NodeId, element: &'a Element) -> bool {
+        let dom = matcher.dom;
+        if element.name.ns != ns!(html) {
+            return false;
+        }
+        let name = &*element.name.local;
+        let mut get = |name: LocalName| matcher.attribute(element, &name);
+        let is_field = matches!(name, "input" | "select" | "textarea");
+        let is_one_of = |kind: &str, kinds: &[&str]| {
+            let mut kinds = kinds.iter();
+            kinds.any(|other| kind.eq_ignore_ascii_case(other))
+        };
+        match self {
+            Self::Target => dom
+                .target
+                .as_deref()
+                .is_some_and(|target| get(local_name!("id")) == Some(target)),
+            Self::Open => {
+                matches!(name, "details" | "dialog") && get(local_name!("open")).is_some()
+            }
+            Self::Checked if name == "option" => get(local_name!("selected")).is_some(),
+            Self::Checked => {
+                let kind = get(local_name!("type")).unwrap_or_default();
+                name == "input"
+                    && get(local_name!("checked")).is_some()
+                    && is_one_of(kind, &["checkbox", "radio"])
+            }
+            Self::Disabled | Self::Enabled => {
+                let is_disabled = get(local_name!("disabled")).is_some();
+                (is_field || matches!(name, "button" | "fieldset" | "optgroup" | "option"))
+                    && is_disabled == matches!(self, Self::Disabled)
+            }
+            Self::Required | Self::Optional => {
+                let is_required = get(local_name!("required")).is_some();
+                is_field && is_required == matches!(self, Self::Required)
+            }
+            Self::PlaceholderShown => {
+                let without = [
+                    "button",
+                    "checkbox",
+                    "color",
+                    "date",
+                    "datetime-local",
+                    "file",
+                    "hidden",
+                    "image",
+                    "month",
+                    "radio",
+                    "range",
+                    "reset",
+                    "submit",
+                    "time",
+                    "week",
+                ];
+                let placeholder = get(local_name!("placeholder")).unwrap_or_default();
+                let value = get(local_name!("value")).unwrap_or_default();
+                let kind = get(local_name!("type")).unwrap_or_default();
+                let is_empty = match name {
+                    "textarea" => dom.node(node).first_child.is_none(),
+                    "input" => value.is_empty() && !is_one_of(kind, &without),
+                    _ => false,
+                };
+                is_empty && !placeholder.is_empty()
+            }
         }
     }
 }
@@ -616,6 +926,12 @@ mod tests {
         assert_eq!(matching("[lang|=en]"), "1");
         assert_eq!(matching("[title^='one'][title$=two][title*='e t']"), "1");
         assert_eq!(matching("[title*='']"), "");
+        assert_eq!(matching("[title='ONE Two']"), "");
+        assert_eq!(matching("[title='ONE Two' i]"), "1");
+        assert_eq!(matching("[title=ONE\\ Two I]"), "1");
+        assert_eq!(matching("[title='one two' s]"), "1");
+        assert!(parse("[title=one x]").is_none());
+        assert!(parse("[title=one i i]").is_none());
     }
 
     #[test]
@@ -631,6 +947,124 @@ mod tests {
         assert_eq!(matching("p:not(.b, :only-child)"), "1");
         assert_eq!(matching(":is(section, .c) > p"), "4");
         assert_eq!(matching("p:nth-child(-n+1)"), "14");
+    }
+
+    #[test]
+    fn unknown_selectors_in_a_list_do_not_spoil_the_others() {
+        assert_eq!(matching(":is(:unknown, section) > p"), "4");
+        assert_eq!(matching(":where(p:unknown(a, b), .b)"), "2");
+        assert_eq!(matching("p:is(:unknown)"), "");
+        // This would match more than it should.
+        assert!(parse(":not(:unknown, p)").is_none());
+        for inner in [
+            ":is(:unknown)",
+            ":is(a, :where(:has(b)))",
+            ":has(b)",
+            ":valid",
+            ":lang(en)",
+            ":nth-child(1 of p)",
+            ":is(:not(a):read-only)",
+        ] {
+            assert!(parse(&format!("p:not({inner})")).is_none(), "{inner}");
+            assert!(parse(&format!("p{inner}")).is_some(), "{inner}");
+        }
+        assert_eq!(matching("p:is(:has(b), .b)"), "2");
+        assert_eq!(matching("p:is()"), "");
+        assert_eq!(matching("p::part(a b)"), "");
+        // Errors inside of errors do not make it look again and again.
+        let deep = ":is(".repeat(100) + "!" + &")!".repeat(100);
+        assert_eq!(matching(&format!("p:is({deep}, .b)")), "2");
+    }
+
+    #[test]
+    fn comments_and_text_count_for_empty_elements() {
+        for (selector, page, expected) in [
+            (":empty", "<p><!-- a --><!-- b --></p>", true),
+            (":empty", "<p><!-- a --> </p>", false),
+            (
+                ":placeholder-shown",
+                "<textarea placeholder=a></textarea>",
+                true,
+            ),
+            (
+                ":placeholder-shown",
+                "<textarea placeholder=a>b</textarea>",
+                false,
+            ),
+        ] {
+            let dom = html::parse(page.as_bytes()).unwrap();
+            let mut elements = dom
+                .page_nodes()
+                .filter(|&node| element(&dom, node).is_some());
+            let last = elements.by_ref().last().unwrap();
+            let selector = parse(selector).unwrap();
+            assert_eq!(
+                selector.matches(&mut Matcher::new(&dom), last),
+                expected,
+                "{page}"
+            );
+        }
+    }
+
+    #[test]
+    fn states_are_those_of_a_page_that_was_just_opened() {
+        for (element, yes, no) in [
+            ("<details open>", ":open", ""),
+            ("<details>", "", ":open"),
+            ("<dialog open>", ":open", ""),
+            (
+                "<p open checked disabled>",
+                "",
+                ":open :checked :disabled :enabled :optional",
+            ),
+            (
+                "<input type=Radio checked>",
+                ":checked :enabled :optional",
+                ":disabled",
+            ),
+            ("<input type=checkbox>", "", ":checked"),
+            (
+                "<input type=text checked required>",
+                ":required",
+                ":checked :optional",
+            ),
+            ("<select disabled>", ":disabled", ":enabled"),
+            ("<input placeholder=a>", ":placeholder-shown", ""),
+            (
+                "<input type=search placeholder=a value=''>",
+                ":placeholder-shown",
+                "",
+            ),
+            ("<input placeholder=a value=b>", "", ":placeholder-shown"),
+            ("<input placeholder=''>", "", ":placeholder-shown"),
+            (
+                "<input type=submit placeholder=a>",
+                "",
+                ":placeholder-shown",
+            ),
+            ("<input>", "", ":placeholder-shown"),
+        ] {
+            let tag = element[1..].split([' ', '>']).next().unwrap();
+            for (states, expected) in [(yes, 1), (no, 0)] {
+                for state in states.split_whitespace() {
+                    let (matches, _) = count(element, &format!("{tag}{state}"));
+                    assert_eq!(matches, expected, "{element} {state}");
+                    let (matches, _) = count(element, &format!("{tag}:not({state})"));
+                    assert_eq!(matches, 1 - expected, "{element} {state}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn states_that_never_occur_do_not_match() {
+        assert_eq!(matching("p:not(:popover-open)"), "124");
+        assert_eq!(matching("p:fullscreen"), "");
+        // Only scripts define elements with a dash in their name.
+        let page = "<a-b>x</a-b><p>y";
+        assert_eq!(count(page, "a-b:defined").0, 0);
+        assert_eq!(count(page, "a-b:not(:defined)").0, 1);
+        assert_eq!(count(page, "p:defined").0, 1);
     }
 
     #[test]

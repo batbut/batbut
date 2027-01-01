@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use batbut::cache::Cache;
 use batbut::dom::NodeId;
+use batbut::dump::{self, Options, Outcome};
 use batbut::fonts::Fonts;
 use batbut::images::Image;
 use batbut::layout::Layout;
 use batbut::loader::{Event, Loader};
-use batbut::net::{Client, Kind, Origin, Response};
+use batbut::net::{Client, Kind, Origin, Reach, Response};
 use batbut::page::{Change, Page};
 use cosmic_text::fontdb;
 use url::Url;
@@ -245,6 +246,15 @@ fn compressed_files_cannot_fill_the_memory() {
 }
 
 #[test]
+fn documents_for_programs_are_smaller() {
+    let page = gzip(&vec![b' '; 9 << 20]);
+    let server = Server::start(move |_, _| answer("200 OK", &["Content-Encoding: gzip"], &page));
+    assert!(get(&Client::new("test", None), &server.url("/")).is_ok());
+    let error = get(&reader(true), &server.url("/")).unwrap_err();
+    assert_eq!(error, "the file is too large");
+}
+
+#[test]
 fn files_that_end_early_are_not_used() {
     let server = Server::start(|_, _| {
         b"200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 9\r\n\r\nshort".to_vec()
@@ -265,7 +275,9 @@ fn cache_saves_requests_and_downloads() {
         match path {
             "/fresh" => answer("200 OK", &["Cache-Control: max-age=60", text], b"fresh"),
             "/private" => answer("200 OK", &["Cache-Control: no-store", "ETag: x"], b"new"),
-            _ if request.contains("if-none-match: w/\"1\"") => b"304 Not Modified\r\n\r\n".to_vec(),
+            _ if request.contains("if-none-match: w/\"1\"") => {
+                b"304 Not Modified\r\nConnection: close\r\n\r\n".to_vec()
+            }
             _ => answer("200 OK", &["ETag: W/\"1\"", text], b"checked"),
         }
     });
@@ -651,4 +663,245 @@ fn the_first_base_with_an_address_counts() {
     let mut view = View::open(server.url("/"));
     view.wait_for_content();
     assert_eq!(server.paths(), ["/", "/css/a.css"]);
+}
+
+/// Like `batbut --dump`, and with `--local` if `local` is set.
+fn reader(local: bool) -> Client {
+    let sites = Vec::new();
+    Client::for_reading("test", None, Reach { local, sites })
+}
+
+/// Returns what is printed, and what is said about it.
+fn dump(url: Url, client: Client) -> (Outcome, String, String) {
+    let (mut output, mut messages) = (Vec::new(), Vec::new());
+    let options = Options {
+        links: true,
+        width: None,
+    };
+    let outcome = dump::dump(url, client, options, &mut output, &mut messages);
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (outcome, text(output), text(messages))
+}
+
+#[test]
+fn pages_are_printed_without_a_window() {
+    let html = b"<title>T</title><link rel=stylesheet href=a.css><h1>Hi</h1>\
+        <p class=x>secret<p>See <a href=/b>this</a> <img src=i.png alt=picture>";
+    let server = files(&[
+        ("/", "text/html", html),
+        ("/a.css", "text/css", b".x { display: none }"),
+    ]);
+    let (outcome, output, messages) = dump(server.url("/"), reader(true));
+    assert_eq!(outcome, Outcome::Readable);
+    let (here, there) = (server.url("/"), server.url("/b"));
+    assert_eq!(
+        output,
+        format!("# Hi\n\nSee this[L1] picture\n\n[L1] {there}\n")
+    );
+    let expected = format!("batbut: {here}, status 200\nbatbut: left out 6 hidden characters\n");
+    assert_eq!(messages, expected);
+    // Neither the image nor the link.
+    assert_eq!(server.paths(), ["/", "/a.css"]);
+}
+
+#[test]
+fn programs_can_tell_what_went_wrong() {
+    let server = files(&[
+        (
+            "/app",
+            "text/html",
+            b"<div id=root></div><script src=a.js></script>",
+        ),
+        ("/image", "image/webp", IMAGE),
+        ("/program", "application/octet-stream", b"MZ"),
+        ("/text", "text/plain", b"\n<b>\x1B[2J\n\n\n  | x\n"),
+    ]);
+    let open = |path| dump(server.url(path), reader(true));
+    let (outcome, output, messages) = open("/app");
+    assert_eq!((outcome, &*output), (Outcome::NeedsScript, ""));
+    assert!(messages.contains("JavaScript"));
+    // What the server has to say about it can be useful.
+    let (outcome, output, messages) = open("/missing");
+    assert_eq!((outcome, &*output), (Outcome::Failed, "gone\n"));
+    assert!(messages.contains("status 404"));
+    for path in ["/image", "/program"] {
+        let (outcome, output, messages) = open(path);
+        assert_eq!((outcome, &*output), (Outcome::Failed, ""));
+        assert_eq!(messages.lines().count(), 1, "{messages}");
+    }
+    let (outcome, output, _) = open("/text");
+    assert_eq!(outcome, Outcome::Readable);
+    assert_eq!(output, "<b>[2J\n\n\n  | x\n");
+
+    let requests = server.paths().len();
+    let (outcome, output, messages) = dump(server.url("/text"), reader(false));
+    assert_eq!((outcome, &*output), (Outcome::Failed, ""));
+    assert!(messages.contains("--local"), "{messages}");
+    assert_eq!(server.paths().len(), requests);
+}
+
+#[test]
+fn pages_that_lead_to_another_one_are_followed() {
+    let refresh = |to: &str| format!("<meta http-equiv=refresh content='0; url={to}'>moved");
+    let server = files(&[
+        ("/", "text/html", refresh("/b#c").as_bytes()),
+        ("/b", "text/html", b"<p>here"),
+        ("/x", "text/html", refresh("/y").as_bytes()),
+        ("/y", "text/html", refresh("/x").as_bytes()),
+        ("/file", "text/html", refresh("file:///").as_bytes()),
+        ("/data", "text/html", refresh("data:text/html,x").as_bytes()),
+        ("/stub", "text/html", refresh("/zip").as_bytes()),
+        (
+            "/download",
+            "text/html",
+            refresh("/zip").replace("'0;", "'3;").as_bytes(),
+        ),
+        (
+            "/search",
+            "text/html",
+            format!("<noscript>{}</noscript>", refresh("/enable")).as_bytes(),
+        ),
+        (
+            "/enable",
+            "text/html",
+            format!("<p>Turn on JavaScript. {}", "Go to settings. ".repeat(40)).as_bytes(),
+        ),
+        (
+            "/plain",
+            "text/html",
+            format!("<noscript>{}</noscript>", refresh("/b")).as_bytes(),
+        ),
+        (
+            "/empty",
+            "text/html",
+            refresh("/zip").replace("moved", "").as_bytes(),
+        ),
+        ("/zip", "application/zip", b"PK"),
+    ]);
+    let open = |path| dump(server.url(path), reader(true));
+    let (outcome, output, messages) = open("/");
+    assert_eq!((outcome, &*output), (Outcome::Readable, "here\n"));
+    let there = server.url("/b");
+    assert_eq!(messages, format!("batbut: {there}, status 200\n"));
+    // Two that lead to each other.
+    let before = server.paths().len();
+    let (outcome, output, messages) = open("/x");
+    assert_eq!((outcome, &*output), (Outcome::Failed, "moved\n"));
+    assert!(messages.contains("keeps leading"), "{messages}");
+    assert_eq!(server.paths().len() - before, 6);
+    // They cannot lead to what a page cannot use.
+    for path in ["/file", "/data"] {
+        let (outcome, output, messages) = open(path);
+        assert_eq!((outcome, &*output), (Outcome::Readable, "moved\n"));
+        assert_eq!(
+            messages,
+            format!("batbut: {}, status 200\n", server.url(path))
+        );
+    }
+    // What can be read stays if the next one cannot be.
+    let (outcome, output, messages) = open("/download");
+    assert_eq!((outcome, &*output), (Outcome::Readable, "moved\n"));
+    assert!(messages.contains("application/zip"), "{messages}");
+    // But that is not what was asked for if nobody has time to read it.
+    let (outcome, output, messages) = open("/stub");
+    assert_eq!((outcome, &*output), (Outcome::Failed, "moved\n"));
+    assert!(messages.contains("cannot be opened"), "{messages}");
+    let (outcome, output, messages) = open("/empty");
+    assert_eq!((outcome, &*output), (Outcome::Failed, ""));
+    assert!(messages.contains("/zip: "), "{messages}");
+    // Some pages for browsers without scripts only say that they need one.
+    let (outcome, output, messages) = open("/search");
+    assert_eq!(outcome, Outcome::NeedsScript);
+    assert!(output.starts_with("Turn on"), "{output}");
+    assert!(messages.contains("JavaScript"), "{messages}");
+    assert_eq!(open("/plain").0, Outcome::Readable);
+    // A missing page is not the page that it leads to.
+    let missing = Server::start(|path, _| match path {
+        "/" => answer("200 OK", &["Content-Type: text/html"], b"home"),
+        _ => {
+            let page = b"<meta http-equiv=refresh content='5; url=/'>gone";
+            answer("404 Not Found", &["Content-Type: text/html"], page)
+        }
+    });
+    let (outcome, output, messages) = dump(missing.url("/a"), reader(true));
+    assert_eq!((outcome, &*output), (Outcome::Failed, "gone\n"));
+    assert!(messages.contains("status 404"), "{messages}");
+
+    // Neither can they leave the sites that a person allows.
+    let sites = vec!["127.0.0.1".into()];
+    let address = server.url("/").port().unwrap();
+    let elsewhere = refresh(&format!("http://a:b@localhost:{address}/b"));
+    let other = files(&[("/", "text/html", elsewhere.as_bytes())]);
+    let client = Client::for_reading("test", None, Reach { local: true, sites });
+    let before = server.paths().len();
+    let (outcome, output, messages) = dump(other.url("/"), client);
+    assert_eq!((outcome, &*output), (Outcome::Failed, "moved\n"));
+    assert!(messages.contains("--site"), "{messages}");
+    assert!(!messages.contains("a:b@"), "{messages}");
+    assert_eq!(server.paths().len(), before);
+}
+
+#[test]
+fn what_is_missing_is_mentioned() {
+    let server = files(&[
+        ("/", "text/html", b"<link rel=stylesheet href=a.css>x"),
+        ("/empty", "text/html", b"<title>x</title><img src=a.png>"),
+        ("/none", "text/plain", b""),
+    ]);
+    let open = |path| dump(server.url(path), reader(true));
+    let (outcome, output, messages) = open("/");
+    assert_eq!((outcome, &*output), (Outcome::Readable, "x\n"));
+    assert!(messages.contains("1 stylesheets are missing"), "{messages}");
+    let (outcome, output, messages) = open("/empty");
+    assert_eq!((outcome, &*output), (Outcome::Failed, ""));
+    assert!(messages.contains("no text"), "{messages}");
+    assert_eq!(open("/none").0, Outcome::Readable);
+}
+
+#[test]
+fn files_packed_in_unknown_ways_are_not_shown() {
+    let server = Server::start(|path, _| {
+        let packing = format!("Content-Encoding: {}", &path[1..]);
+        answer("200 OK", &["Content-Type: text/plain", &packing], b"x")
+    });
+    for (packing, is_known) in [
+        ("br", false),
+        ("ZSTD", false),
+        ("utf-8", true),
+        ("none", true),
+    ] {
+        let (outcome, output, messages) = dump(server.url(&format!("/{packing}")), reader(true));
+        let expected = if is_known {
+            Outcome::Readable
+        } else {
+            Outcome::Failed
+        };
+        assert_eq!(outcome, expected, "{packing}: {output}{messages}");
+    }
+}
+
+#[test]
+fn nobody_has_to_listen_to_the_end() {
+    struct Broken(std::io::ErrorKind);
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let server = files(&[("/", "text/html", b"<p>x")]);
+    for (kind, expected) in [
+        (std::io::ErrorKind::BrokenPipe, Outcome::Readable),
+        (std::io::ErrorKind::StorageFull, Outcome::Failed),
+    ] {
+        let options = Options::default();
+        let (mut output, mut messages) = (Broken(kind), Broken(kind));
+        let url = server.url("/");
+        let outcome = dump::dump(url, reader(true), options, &mut output, &mut messages);
+        assert_eq!(outcome, expected);
+    }
 }

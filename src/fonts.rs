@@ -72,6 +72,11 @@ impl Fonts {
         Some(Self::new(locale, db))
     }
 
+    /// For styles without drawing anything, which needs no fonts at all.
+    pub fn none() -> Self {
+        Self::new("en-US".into(), fontdb::Database::new())
+    }
+
     pub fn new(locale: String, installed: fontdb::Database) -> Self {
         let mut db = fontdb::Database::new();
         db.set_serif_family(installed.family_name(&fontdb::Family::Serif));

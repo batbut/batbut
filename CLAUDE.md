@@ -70,7 +70,8 @@ tahap ada di `README.md`.
 Alur: `html.rs` → `dom.rs` → `style.rs` → `layout.rs` → `paint.rs` → `window.rs`.
 `page.rs` mengurus halaman dari alamat sampai siap ditata, memakai `loader.rs`
 (thread yang hanya hidup saat ada pekerjaan) → `net.rs` → `cache.rs`; gambar di
-`images.rs` dan `decode.rs`. Hanya `paint.rs` dan `window.rs` yang boleh tahu soal
+`images.rs` dan `decode.rs`. `--dump` memakai jalur tanpa jendela: `page.rs` →
+`read.rs` (DOM dan style menjadi teks) → `dump.rs`. Hanya `paint.rs` dan `window.rs` yang boleh tahu soal
 piksel dan jendela, supaya engine bisa dipakai tanpa jendela.
 CSS dibaca `css.rs`, selector dicocokkan `selector.rs`, font diatur `fonts.rs`, dan
 gaya bawaan browser ada di `ua.css`.
@@ -81,9 +82,43 @@ gaya bawaan browser ada di `ua.css`.
   lain. `Client` punya dua agent: `public` hanya ke internet, `local` hanya ke
   jaringan sendiri. Agent yang mendapat jawaban yang menentukan `is_local`, bukan
   nama situsnya. Halaman dari server lokal tidak pernah disimpan di cache.
+- `Reach` (`net.rs`) berisi izin dari orang: `--local` dan `--site`. Keduanya hanya
+  dibaca sebelum `--dump`, supaya izin `batbut --dump *` di program agen tidak ikut
+  mengizinkan yang lain. Tanpa `--local`, `main.rs` hanya memeriksa apakah ada berkas
+  atau folder di folder ini yang namanya sama dengan bagian pertama alamatnya (`is_here`);
+  jalur lain bisa menghubungi komputer lain. Di cache, unduhan tanpa `--local` punya
+  kunci berawalan `public`.
+- Alamat internet milik komputer ini, dan jaringan IPv6 /64-nya, dihitung lokal
+  (`route` di `net.rs`). Nama seperti `.local` dan `.lan` ditolak tanpa `--local` sebelum
+  DNS ditanya.
+- Selector yang tidak bisa dinilai (`Part::Unsure`, misalnya `:has()`) tidak pernah cocok,
+  dan `:not()` di sekitarnya membuang aturannya. Jangan ditebak: teks yang tersembunyi bisa
+  tampil, atau sebaliknya. `Part::State` untuk keadaan yang terbaca dari atribut, dan
+  `Part::Never` untuk yang pasti tidak berlaku di halaman yang baru dibuka.
+- Di `read.rs`, dua teks yang terpisah di layar tidak boleh menempel jadi satu angka, dan
+  satu kata tidak boleh terbelah: lihat `Gap` dan `Width`.
+- Aturan CSS yang bersarang menyimpan selector induknya di `Part::Parent`, dipakai bersama
+  lewat `Rc`. Jangan menyalin selector induk ke setiap anak: `a, b { a, b { … } }` akan
+  berlipat ganda. Setiap pemakaian induk mengurangi `room` sebanyak jumlah selectornya.
+- Pembaca nilai CSS harus berhenti di `{`. Isi aturan dicoba dulu sebagai deklarasi, jadi
+  nilai yang dibaca sampai habis membuat waktunya kuadratik (`background`, `font_family`).
+- `<meta http-equiv=refresh>` hanya diikuti di `--dump` (`dump::load`). Halaman
+  berikutnya dibuka dengan halaman sebelumnya sebagai asal, jadi semua aturan halaman
+  tetap berlaku.
+- Yang dicetak ke stdout hanya isi halaman, dan ke stderr hanya kata-kata batbut.
+  Semua teks dari halaman atau server lewat `text::Filter` atau `text::visible`
+  sebelum dicetak. Arti kode keluar ada di `README.md`.
+- `read.rs` tidak memakai layout atau font. Angka tidak boleh berubah arti: pangkat,
+  catatan kaki, pecahan, dan sel tabel punya tes sendiri. Rumus dibaca dari yang terlihat,
+  bukan dari `alttext` atau TeX, karena keduanya bisa berbeda tanpa ada yang tahu. Letak
+  kode dicatat di `Reading::code`, jadi jangan mencari tiga backtick di dalam teks. Nomor
+  tautan hanya ditambahkan saat mencetak (`dump.rs`), dan teks yang menirunya diubah.
 - Semua yang bisa dibuat besar oleh halaman harus punya batas dan tes: `MAX_PARTS`
-  (`html.rs` dan `css.rs`), `MAX_WORK` (`selector.rs`), `MAX_STYLESHEET_TEXT` dan
-  `MAX_STYLESHEET_TIME` (`page.rs`), `MAX_WAITING_PIXELS` (`loader.rs`),
+  (`html.rs` dan `css.rs`), `MAX_TIME` (`html.rs` dan `dump.rs`), `MAX_READING_SIZE`
+  (`net.rs`), `MAX_TEXT`, `MAX_ADDRESS`, dan `MAX_ADDRESSES` (`read.rs`),
+  `MAX_REFRESHES` dan `MAX_MARKS` (`dump.rs`), `MAX_WORK` (`selector.rs`),
+  `MAX_STYLESHEET_TEXT`, `MAX_STYLESHEET_TIME`, dan `MAX_REFRESH_NODES` (`page.rs`),
+  `MAX_WAITING_PIXELS` (`loader.rs`),
   `MAX_PARAGRAPH`, `MAX_SPANS`, dan `MAX_SAVED_BLOCKS` (`layout.rs`), `MAX_LAYERS`
   dan `MAX_GLYPH_BYTES` (`paint.rs`). Kalau batasnya tercapai, sisa halaman tampil
   lebih sederhana; halamannya tidak ditolak.
@@ -124,7 +159,8 @@ tahap selesai, termasuk bagian "Yang sudah didukung", dan naikkan versi minor
 
 Batasan yang sudah diketahui:
 
-- CSS yang belum didukung tercantum di `README.md`. Aturan `@` dilewati utuh.
+- CSS yang belum didukung tercantum di `README.md`. Dari aturan `@`, hanya `@layer`,
+  `@supports`, dan `@media` tanpa syarat yang dibaca; yang lain dilewati utuh.
 - Flex, grid, dan tabel masih ditumpuk sebagai blok biasa (tahap 5).
 - `<sub>` dan `<sup>` tidak menambah tinggi baris seperti di Chromium.
 - Style masih dihitung untuk seluruh halaman di awal, setelah semua stylesheet
@@ -136,4 +172,7 @@ Batasan yang sudah diketahui:
 - Setiap start mengindeks semua font sistem (sekitar 60 ms CPU di Windows). Indeks
   yang disimpan di disk adalah penghematan berikutnya.
 - Tombol End menata sisa halaman sekaligus: HTML 1,2 MB butuh sekitar 1,4 detik.
-- `html5ever` melambat kuadratik pada elemen yang bersarang ribuan tingkat.
+- `html5ever` melambat kuadratik pada tag yang tidak ditutup, jadi halaman seperti
+  itu terpotong setelah 10 detik (`MAX_TIME` di `html.rs`). Selama itu jendelanya diam.
+- `--dump` tidak membaca teks di dalam SVG, dan kehilangan pangkat di rumus KaTeX
+  karena MathML-nya ada di kotak 1 piksel.

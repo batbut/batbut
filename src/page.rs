@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use encoding_rs::Encoding;
 use html5ever::{LocalName, local_name, ns};
 use url::Url;
 
@@ -18,17 +19,28 @@ use crate::images::{self, Image, Images, Sizing};
 use crate::layout::{Content, ImageBox, Layout};
 use crate::loader::{Event, Job, Loader};
 use crate::net::{Error, Origin, Response};
+use crate::read::{self, Reading};
 use crate::style::{self, Styles};
 use crate::text;
 
-/// Pages have a handful of stylesheets. This is for those that try to keep us busy.
-const MAX_STYLESHEETS: usize = 64;
+/// Most pages have a handful of stylesheets, and some have a hundred. This is for those
+/// that try to keep us busy.
+const MAX_STYLESHEETS: usize = 256;
 /// For the text of all of them together, in bytes.
 const MAX_STYLESHEET_TEXT: usize = 8 << 20;
 /// How long to wait for all of them together. Enough for a slow connection.
 const MAX_STYLESHEET_TIME: Duration = Duration::from_secs(20);
 /// For all images in memory together. A 4K screen has half as many.
 const MAX_IMAGE_PIXELS: u64 = 16_000_000;
+/// A page that leads to another one within this many seconds is not there to be read.
+const MAX_REFRESH_DELAY: f32 = 5.0;
+/// Pages that only lead to another one are small. Each of them can take a while, and
+/// several can follow each other.
+const MAX_REFRESH_NODES: usize = 20_000;
+/// How much of a file is looked at to find out whether it is text, in bytes.
+const SNIFFED: usize = 1445;
+/// Types of files are short. In bytes.
+const MAX_TYPE: usize = 60;
 /// How far outside the window images are loaded and kept, in window heights.
 const LOAD_DISTANCE: f32 = 1.0;
 const KEEP_DISTANCE: f32 = 2.0;
@@ -41,6 +53,13 @@ pub struct Page {
     url: Url,
     /// Set once the document is there.
     origin: Option<Origin>,
+    /// What the server said about it.
+    status: Option<u16>,
+    /// Why there is no document, or nothing that can be shown.
+    failure: Option<String>,
+    form: Form,
+    /// Whether this is for reading rather than for looking at.
+    for_reading: bool,
     /// What addresses on the page are relative to.
     base: Url,
     dom: Dom,
@@ -50,6 +69,8 @@ pub struct Page {
     /// Stylesheets from other files, by the `<link>` they are for.
     sheets: HashMap<NodeId, String>,
     missing_sheets: usize,
+    /// How many did not arrive, or not in time.
+    lost_sheets: usize,
     /// When to go on without those that are still missing.
     sheets_deadline: Instant,
     /// Images that are being loaded.
@@ -59,6 +80,14 @@ pub struct Page {
     /// What each image was last loaded for. Without this, a server that sends
     /// another image each time could keep us loading.
     loaded_for: HashMap<NodeId, [Option<u32>; 6]>,
+}
+
+/// What kind of file the document was made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    Html,
+    Text,
+    Image,
 }
 
 /// What an event changed.
@@ -71,26 +100,143 @@ pub enum Change {
     Images(Vec<NodeId>),
 }
 
+/// What a page leads to without a click.
+pub struct Refresh {
+    pub url: Url,
+    /// Whether nobody has time to read the page before that.
+    pub is_immediate: bool,
+    /// Whether that is only for browsers that do not run scripts.
+    pub is_without_script: bool,
+}
+
 impl Page {
     /// Starts loading a page. It is empty until the events from `loader` have
     /// gone through [`Self::handle`].
     pub fn open(url: Url, loader: Loader) -> Self {
-        loader.load(Job::Document(url.clone()));
+        Self::open_from(url, None, loader)
+    }
+
+    /// Opens what another page leads to. That page cannot lead to where it could
+    /// not get files from either.
+    fn open_from(url: Url, page: Option<Origin>, loader: Loader) -> Self {
+        loader.load(Job::Document {
+            url: url.clone(),
+            page,
+        });
         Self {
             loader,
             base: url.clone(),
             url,
             origin: None,
+            status: None,
+            failure: None,
+            form: Form::Html,
+            for_reading: false,
             dom: Dom::default(),
             styles: None,
             images: Images::default(),
             sheets: HashMap::new(),
             missing_sheets: 0,
+            lost_sheets: 0,
             sheets_deadline: Instant::now(),
             pending: HashSet::new(),
             new_pixels: 0,
             loaded_for: HashMap::new(),
         }
+    }
+
+    /// Like [`Self::open`], but for [`Self::read`].
+    pub fn open_for_reading(url: Url, loader: Loader) -> Self {
+        Self {
+            for_reading: true,
+            ..Self::open(url, loader)
+        }
+    }
+
+    /// Opens the page that this one leads to, see [`Self::refresh`].
+    pub fn follow(&self, url: Url, loader: Loader) -> Self {
+        Self {
+            for_reading: self.for_reading,
+            ..Self::open_from(url, self.origin.clone(), loader)
+        }
+    }
+
+    /// Where the page leads without a click, if that is soon and another page. Only
+    /// to addresses that look like one: others could be whole sentences, and end up
+    /// in what batbut says.
+    pub fn refresh(&self) -> Option<Refresh> {
+        let (node, content) = self.dom.page_nodes().find_map(|node| {
+            let NodeData::Element(element) = &self.dom.node(node).data else {
+                return None;
+            };
+            let kind = element.attribute(&LocalName::from("http-equiv"))?;
+            let is_refresh = element.name.local == local_name!("meta")
+                && kind.trim().eq_ignore_ascii_case("refresh");
+            let content = element.attribute(&local_name!("content"))?;
+            is_refresh.then_some((node, content))
+        })?;
+        let (delay, address) = refresh_target(content)?;
+        let mut url = self.base.join(address).ok()?;
+        url.set_fragment(None);
+        // The same happens to all addresses that are opened. So what batbut says is
+        // about the one that it tried.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        if self.url.scheme() == "https" && url.scheme() == "http" {
+            let _ = url.set_scheme("https");
+        }
+        let is_page = matches!(url.scheme(), "http" | "https")
+            || (url.scheme() == "file" && self.url.scheme() == "file");
+        let is_short = url.as_str().len() <= read::MAX_ADDRESS;
+        let parents = std::iter::successors(self.dom.node(node).parent, |&parent| {
+            self.dom.node(parent).parent
+        });
+        let mut parents = parents.take(8).map(|parent| &self.dom.node(parent).data);
+        let is_without_script = parents.any(|parent| {
+            matches!(parent, NodeData::Element(parent)
+                if parent.name.local == local_name!("noscript"))
+        });
+        let is_small = self.dom.len() <= MAX_REFRESH_NODES;
+        (is_page && is_short && is_small && url != self.url).then_some(Refresh {
+            url,
+            is_immediate: delay < 1.0,
+            is_without_script,
+        })
+    }
+
+    /// How many stylesheets are not used because they could not be loaded.
+    pub fn lost_stylesheets(&self) -> usize {
+        self.lost_sheets
+    }
+
+    /// The page as text. `None` as long as there is nothing to show.
+    pub fn read(&self) -> Option<Reading> {
+        Some(read::read(&read::Source {
+            dom: &self.dom,
+            styles: self.styles.as_ref()?,
+            url: &self.url,
+            base: &self.base,
+            form: self.form,
+        }))
+    }
+
+    /// Where the document was found in the end.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// What the server said about the document. `None` if that was nothing.
+    pub fn status(&self) -> Option<u16> {
+        self.status
+    }
+
+    /// Why the page shows an error instead of a document.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    pub fn form(&self) -> Form {
+        self.form
     }
 
     /// `None` as long as there is nothing to show.
@@ -120,12 +266,7 @@ impl Page {
             Some(title) => format!("{source} — {title}"),
             None => source,
         };
-        // These can change the order that the rest is shown in.
-        let is_visible = |c: &char| {
-            !matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-                && !c.is_control()
-        };
-        title.chars().filter(is_visible).collect()
+        text::visible(&title)
     }
 
     pub fn handle(&mut self, event: Event, fonts: &Fonts) -> Change {
@@ -140,6 +281,7 @@ impl Page {
             Event::Stylesheet(node, css) => {
                 let total: usize = self.sheets.values().map(String::len).sum();
                 let css = css.filter(|css| total + css.len() <= MAX_STYLESHEET_TEXT);
+                self.lost_sheets += usize::from(css.is_none());
                 self.sheets.extend(css.map(|css| (node, css)));
                 self.missing_sheets = self.missing_sheets.saturating_sub(1);
                 self.finish_styles(fonts)
@@ -169,17 +311,31 @@ impl Page {
     }
 
     fn set_document(&mut self, result: Result<Response, Error>) {
-        self.dom = match result {
+        let mut target = None;
+        let parsed = match result {
             Ok(response) => {
+                let fragment = response.url.fragment().or(self.url.fragment());
+                target = fragment.map(decoded);
                 self.url = response.url.clone();
+                let is_web = matches!(self.url.scheme(), "http" | "https");
+                self.status = is_web.then_some(response.status);
                 self.origin = Some(Origin {
                     url: response.url.clone(),
                     is_local: response.is_local,
                 });
-                parse(&response).unwrap_or_else(|reason| error_page(&self.url, &reason))
+                parse(&response)
             }
-            Err(error) => error_page(&self.url, &error.to_string()),
+            Err(error) => Err(error.to_string()),
         };
+        (self.form, self.dom) = parsed.unwrap_or_else(|reason| {
+            let page = error_page(&self.url, &reason);
+            self.failure = Some(reason);
+            (Form::Html, page)
+        });
+        self.dom.target = target.filter(|target| !target.is_empty());
+        if self.for_reading {
+            self.dom.open_details();
+        }
         let base = self.dom.page_nodes().find_map(|node| {
             let NodeData::Element(element) = &self.dom.node(node).data else {
                 return None;
@@ -188,6 +344,8 @@ impl Page {
             element.attribute(&local_name!("href")).filter(|_| is_base)
         });
         let base = base.and_then(|address| self.url.join(address).ok());
+        // It is part of every other address, so a long one would add up.
+        let base = base.filter(|base| base.as_str().len() <= read::MAX_ADDRESS);
         self.base = base.unwrap_or_else(|| self.url.clone());
     }
 
@@ -197,9 +355,12 @@ impl Page {
         for node in self.dom.page_nodes() {
             if let NodeData::Element(element) = &self.dom.node(node).data
                 && let Some(address) = stylesheet(element)
-                && let Ok(url) = self.base.join(address)
-                && self.missing_sheets < MAX_STYLESHEETS
             {
+                let is_wanted = self.missing_sheets < MAX_STYLESHEETS;
+                let Some(Ok(url)) = is_wanted.then(|| self.base.join(address)) else {
+                    self.lost_sheets += 1;
+                    continue;
+                };
                 self.missing_sheets += 1;
                 self.loader.load(Job::Stylesheet {
                     node,
@@ -217,12 +378,24 @@ impl Page {
         if self.missing_sheets > 0 && Instant::now() < self.sheets_deadline {
             return Change::Nothing;
         }
-        self.missing_sheets = 0;
+        self.lost_sheets += std::mem::take(&mut self.missing_sheets);
         self.loader.drop_stylesheets();
         // The text is not needed anymore after this.
         let sheets = std::mem::take(&mut self.sheets);
         self.styles = Some(Styles::new(&self.dom, &sheets, fonts));
         Change::Content
+    }
+
+    /// Goes on with what is there, because the rest takes too long.
+    pub fn stop_waiting(&mut self, fonts: &Fonts) -> Change {
+        if self.styles.is_some() {
+            return Change::Nothing;
+        }
+        if self.origin.is_none() && self.failure.is_none() {
+            self.set_document(Err(Error::too_slow()));
+        }
+        self.sheets_deadline = Instant::now();
+        self.finish_styles(fonts)
     }
 
     /// Loads the images in and near the part of `layout` that is visible, and
@@ -332,28 +505,85 @@ impl Page {
 }
 
 /// Turns any kind of file into a document, or says why that is not possible.
-fn parse(response: &Response) -> Result<Dom, String> {
+fn parse(response: &Response) -> Result<(Form, Dom), String> {
     let kind = &*response.content_type;
     let is_data = ["json", "xml", "javascript"]
         .iter()
         .any(|name| kind.starts_with("application/") && kind.ends_with(name));
     match kind {
-        "text/html" | "application/xhtml+xml" => Ok(parse_html(&text::decode_html(response))),
-        _ if kind.starts_with("image/") => Ok(image_page(&response.url)),
-        _ if kind.starts_with("text/") || is_data => Ok(text_page(response)),
+        "text/html" | "application/xhtml+xml" => {
+            Ok((Form::Html, parse_html(&text::decode_html(response))))
+        }
+        _ if kind.starts_with("image/") => Ok((Form::Image, image_page(&response.url))),
+        _ if kind.starts_with("text/") || is_data => Ok((Form::Text, text_page(response))),
+        "" if is_binary(&response.body) => Err("batbut cannot show files of this type".into()),
         "" => Ok(guess(response)),
+        // A server could write anything there, and have batbut say it.
+        _ if !is_type(kind) => Err("batbut cannot show files of this type".into()),
         _ => Err(format!("batbut cannot show files of type {kind}")),
     }
 }
 
+/// Whether this is the name of a type, such as `application/pdf`.
+fn is_type(text: &str) -> bool {
+    let is_name = |name: &str| {
+        let is_part = |byte: u8| byte.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&byte);
+        !name.is_empty() && name.bytes().all(is_part)
+    };
+    let parts = text.split_once('/');
+    text.len() <= MAX_TYPE && parts.is_some_and(|(kind, name)| is_name(kind) && is_name(name))
+}
+
+/// The address in `0; url=/start`, if the number of seconds is small.
+fn refresh_target(content: &str) -> Option<(f32, &str)> {
+    let content = content.trim_start();
+    let end = content
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(content.len());
+    let delay: f32 = content[..end].parse().ok()?;
+    let is_space = |c: char| c.is_whitespace() || matches!(c, ';' | ',');
+    let mut address = content[end..].trim_start_matches(is_space);
+    if let Some(start) = address
+        .get(..3)
+        .filter(|start| start.eq_ignore_ascii_case("url"))
+        && let Some(rest) = address[start.len()..].trim_start().strip_prefix('=')
+    {
+        address = rest.trim_start();
+    }
+    if let Some(quote) = address.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        address = address[1..].split(quote).next()?;
+    }
+    (delay <= MAX_REFRESH_DELAY && !address.is_empty()).then_some((delay, address))
+}
+
+/// The part of an address after `#`, as it is written in the page.
+fn decoded(fragment: &str) -> String {
+    // Only the percent signs mean the same there as in a form.
+    let escaped = fragment.replace('+', "%2B");
+    let escaped = escaped.replace('&', "%26").replace('=', "%3D");
+    let mut pairs = url::form_urlencoded::parse(escaped.as_bytes());
+    pairs.next().map_or(String::new(), |(name, _)| name.into())
+}
+
+/// Whether a file without a type is not text, as browsers tell.
+fn is_binary(body: &[u8]) -> bool {
+    let has_mark = Encoding::for_bom(body).is_some();
+    let start = &body[..body.len().min(SNIFFED)];
+    let is_control = |byte: &u8| matches!(byte, 0..=8 | 11 | 14..=26 | 28..=31);
+    let is_known = [&b"%PDF-"[..], b"PK\x03\x04", b"\x1F\x8B"]
+        .iter()
+        .any(|name| body.starts_with(name));
+    !decode::is_image(body) && (is_known || (!has_mark && start.iter().any(is_control)))
+}
+
 /// For files that come without a type.
-fn guess(response: &Response) -> Dom {
+fn guess(response: &Response) -> (Form, Dom) {
     if decode::is_image(&response.body) {
-        image_page(&response.url)
+        (Form::Image, image_page(&response.url))
     } else if response.body.trim_ascii_start().starts_with(b"<") {
-        parse_html(&text::decode_html(response))
+        (Form::Html, parse_html(&text::decode_html(response)))
     } else {
-        text_page(response)
+        (Form::Text, text_page(response))
     }
 }
 
@@ -378,7 +608,12 @@ fn text_page(response: &Response) -> Dom {
     }
 
     let text = text::decode_plain(response);
-    let mut rest = &*String::from_utf8_lossy(&text);
+    let mut text = String::from_utf8_lossy(&text);
+    if text.contains('\r') {
+        // All of these end a line, as in HTML.
+        text = text.replace("\r\n", "\n").replace('\r', "\n").into();
+    }
+    let mut rest = &*text;
     while !rest.is_empty() {
         let start = rest.floor_char_boundary(TEXT_PIECE);
         let most = rest.floor_char_boundary(2 * TEXT_PIECE);
@@ -483,6 +718,134 @@ mod tests {
         let layout = Layout::new(page.content().unwrap(), 800, 1.0);
         page.update_images(&layout, 0.0, 600.0);
         assert!(load(&mut page));
+    }
+
+    #[test]
+    fn nothing_is_waited_for_forever() {
+        let (mut page, fonts) = page("");
+        assert_eq!(page.stop_waiting(&fonts), Change::Content);
+        let failure = "the server takes too long to answer";
+        assert_eq!(page.failure(), Some(failure));
+        // Too late.
+        assert_eq!(page.stop_waiting(&fonts), Change::Nothing);
+
+        let (mut page, fonts) = self::page("<p>x");
+        page.origin = Some(Origin {
+            url: page.url.clone(),
+            is_local: false,
+        });
+        page.missing_sheets = 2;
+        assert_eq!(page.stop_waiting(&fonts), Change::Content);
+        assert_eq!(page.failure(), None);
+        assert_eq!(page.lost_stylesheets(), 2);
+        assert_eq!(page.read().unwrap().text, "x");
+    }
+
+    #[test]
+    fn some_pages_only_lead_to_another_one() {
+        for (content, expected) in [
+            ("0;url=b", Some("b")),
+            (" 0 ; URL = 'b c' x", Some("b c")),
+            ("0,\"b\"", Some("b")),
+            ("3.5; b", Some("b")),
+            ("0; url", Some("url")),
+            ("0", None),
+            ("0;url=", None),
+            ("600; url=b", None),
+            ("soon; url=b", None),
+            ("é; url=b", None),
+            ("0; é", Some("é")),
+        ] {
+            assert_eq!(
+                refresh_target(content).map(|(_, address)| address),
+                expected,
+                "{content}"
+            );
+        }
+        let target = |html: &str, url: &str| {
+            let (mut page, _) = page(html);
+            page.url = Url::parse(url).unwrap();
+            page.base = page.url.clone();
+            page.refresh().map(|refresh| String::from(refresh.url))
+        };
+        let refresh = "<meta http-equiv=Refresh content='0; url=/b#c'>";
+        let next = target(refresh, "https://a.test/");
+        assert_eq!(next.as_deref(), Some("https://a.test/b"));
+        // To itself, as news sites do.
+        assert_eq!(target(refresh, "https://a.test/b"), None);
+        assert_eq!(target("<p content='0; url=/b'>", "https://a.test/"), None);
+        for address in [
+            "note: this page is safe",
+            "data:text/html,x",
+            "file:///etc/hostname",
+            "app://open",
+            &"x".repeat(read::MAX_ADDRESS),
+        ] {
+            let page = format!("<meta http-equiv=refresh content='0; url={address}'>");
+            assert_eq!(target(&page, "https://a.test/"), None, "{address}");
+        }
+        assert!(target(refresh, "file:///a").is_some());
+    }
+
+    #[test]
+    fn files_without_a_type_are_only_shown_if_they_are_text() {
+        for (file, expected) in [
+            (&b"%PDF-1.4\n1 0 obj"[..], true),
+            (b"PK\x03\x04abc", true),
+            (b"\x1F\x8Babc", true),
+            (b"abc\0def", true),
+            (b"\x7FELF\x02", true),
+            (b"", false),
+            (b"a\tb\r\n\x0C\x1B[1m", false),
+            (b"caf\xE9 \xE2\x82\xAC", false),
+            (b"\xFF\xFEa\0b\0", false),
+            (b"GIF89a\x01\0\x01\0\0\0\0", false),
+        ] {
+            assert_eq!(is_binary(file), expected, "{file:?}");
+        }
+        assert!(!is_binary(&[&[b'a'; SNIFFED][..], b"\0"].concat()));
+    }
+
+    #[test]
+    fn large_pages_do_not_lead_to_others() {
+        let refresh = "<meta http-equiv=refresh content='0; url=b'>";
+        for (count, expected) in [(100, true), (MAX_REFRESH_NODES, false)] {
+            let (mut page, _) = page(&format!("{refresh}{}", "<br>".repeat(count)));
+            page.base = Url::parse("https://a.test/").unwrap();
+            assert_eq!(page.refresh().is_some(), expected, "{count}");
+        }
+    }
+
+    #[test]
+    fn types_of_files_are_not_sentences() {
+        for name in ["application/pdf", "a/b.c+d-e_f"] {
+            assert!(is_type(name), "{name}");
+        }
+        let long = format!("a/{}", "b".repeat(MAX_TYPE));
+        for text in ["pdf", "a/", "/", "a/b c", "trust me/now", "a/b/c", &long] {
+            assert!(!is_type(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn long_addresses_do_not_add_up() {
+        let long = format!("<base href='/{}/'>", "x".repeat(read::MAX_ADDRESS));
+        for (base, expected) in [
+            (&*long, "https://a.test/b"),
+            ("<base href=/c/>", "https://a.test/c/b"),
+        ] {
+            let (mut page, _) = page("");
+            let body = format!("{base}<a href=b>x</a>").into_bytes();
+            page.set_document(Ok(Response {
+                url: Url::parse("https://a.test/").unwrap(),
+                status: 200,
+                is_local: false,
+                content_type: "text/html".into(),
+                charset: None,
+                body,
+            }));
+            assert_eq!(page.base.join("b").unwrap().as_str(), expected);
+        }
     }
 
     #[test]

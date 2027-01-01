@@ -5,7 +5,9 @@
 //! style and the same rules share one [`Style`], so a page needs a 4-byte id per
 //! node and only a few dozen styles.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use cosmic_text::Color;
 use html5ever::{LocalName, local_name, ns};
@@ -33,6 +35,13 @@ const MATCH_WORK: usize = 10;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     pub display: Display,
+    /// Whether it has `position: absolute` or `fixed`.
+    pub is_absolute: bool,
+    pub floats: bool,
+    /// Whether flex boxes in it are below each other.
+    pub is_column: bool,
+    /// On which sides there is a margin of unknown size.
+    pub has_unclear_margin: [bool; 4],
     pub color: Color,
     pub background_color: Color,
     pub font_family: FontFamily,
@@ -93,6 +102,10 @@ impl Style {
     /// What the root of the document inherits from.
     pub const INITIAL: Self = Self {
         display: Display::Inline,
+        is_absolute: false,
+        floats: false,
+        is_column: false,
+        has_unclear_margin: [false; 4],
         color: Color::rgb(0, 0, 0),
         background_color: TRANSPARENT,
         font_family: FontFamily::Serif,
@@ -105,6 +118,7 @@ impl Style {
         text_decoration: TextDecoration {
             underline: false,
             line_through: false,
+            overline: false,
         },
         raise: 0.0,
         image_align: ImageAlign::Baseline,
@@ -162,6 +176,9 @@ impl Style {
     fn copy(&mut self, property: Property, from: &Self) {
         match property {
             Property::Display => self.display = from.display,
+            Property::Position => self.is_absolute = from.is_absolute,
+            Property::Float => self.floats = from.floats,
+            Property::FlexDirection => self.is_column = from.is_column,
             Property::Color => self.color = from.color,
             Property::BackgroundColor => self.background_color = from.background_color,
             Property::FontFamily => self.font_family = from.font_family.clone(),
@@ -180,7 +197,11 @@ impl Style {
             }
             Property::WhiteSpace => self.white_space = from.white_space,
             Property::ListStyle => self.list_style = from.list_style,
-            Property::Margin(side) => self.margin[side as usize] = from.margin[side as usize],
+            Property::Margin(side) => {
+                let side = side as usize;
+                self.margin[side] = from.margin[side];
+                self.has_unclear_margin[side] = from.has_unclear_margin[side];
+            }
             Property::Padding(side) => self.padding[side as usize] = from.padding[side as usize],
             Property::BorderWidth(side) => {
                 self.border[side as usize].width = from.border[side as usize].width;
@@ -289,8 +310,11 @@ impl<'a> Cascade<'a> {
         let mut key = self.rules.matching(&mut self.matcher, node, element);
         key.insert(0, parent);
 
-        let inline = element
-            .attribute(&local_name!("style"))
+        let inline = element.attribute(&local_name!("style"));
+        // The same attribute can be on many elements, if a tag is never closed.
+        self.matcher.work(inline.map_or(0, attribute_work));
+        let inline = inline
+            .filter(|_| !self.matcher.is_exhausted())
             .map(css::parse_declarations);
         let hints = size_hints(element);
         let is_shared = inline.is_none() && hints.is_none();
@@ -302,6 +326,10 @@ impl<'a> Cascade<'a> {
             .iter()
             .map(|&block| &self.rules.blocks[block as usize]);
         let blocks: Vec<&Declarations> = hints.iter().chain(rules).chain(&inline).collect();
+        let built_in = key[1..]
+            .iter()
+            .filter(|&&block| block < self.rules.built_in);
+        let built_in = hints.iter().count() + built_in.count();
         for block in &blocks {
             let declarations = block.normal.iter().chain(&block.important);
             self.matcher
@@ -310,13 +338,16 @@ impl<'a> Cascade<'a> {
         let style = compute(
             &self.styles[parent as usize],
             &blocks,
+            built_in,
             self.rem,
-            |families| {
+            &mut |families| {
                 families.iter().find_map(|family| {
-                    self.families
-                        .entry(family.clone())
-                        .or_insert_with(|| self.fonts.find(family))
-                        .clone()
+                    if let Some(found) = self.families.get(family) {
+                        return found.clone();
+                    }
+                    let found = self.fonts.find(family);
+                    self.families.insert(family.clone(), found.clone());
+                    found
                 })
             },
         );
@@ -347,7 +378,7 @@ fn size_hints(element: &Element) -> Option<Declarations> {
     let normal: Vec<_> = width.into_iter().chain(height).collect();
     (!normal.is_empty()).then_some(Declarations {
         normal,
-        important: Vec::new(),
+        ..Declarations::default()
     })
 }
 
@@ -365,28 +396,54 @@ pub(crate) fn dimension(value: &str) -> Option<css::Length> {
     })
 }
 
+/// How much work it is to read an attribute that has to be read from start to end.
+/// This is enough for the largest documents, if they do not repeat it.
+fn attribute_work(value: &str) -> usize {
+    8 * value.len()
+}
+
 /// Whether the `media` attribute, if any, allows use on a screen.
 pub(crate) fn applies_to_screen(element: &Element) -> bool {
     let media = element.attribute(&local_name!("media")).unwrap_or_default();
-    ["", "all", "screen"].contains(&media.trim())
+    css::applies_to_screens(media)
 }
 
 /// Applies `blocks`, least important first, on top of what `parent` passes on.
-/// `rem` is unknown only for the root element itself.
+/// The first `built_in` of them are not from the page. `rem` is unknown only for the
+/// root element itself.
 fn compute(
     parent: &Style,
     blocks: &[&Declarations],
+    built_in: usize,
     rem: Option<f32>,
-    mut find_family: impl FnMut(&[FontFamily]) -> Option<FontFamily>,
+    find_family: &mut dyn FnMut(&[FontFamily]) -> Option<FontFamily>,
 ) -> Style {
+    let important = |is_layered| {
+        let blocks = blocks
+            .iter()
+            .filter(move |block| block.is_layered == is_layered);
+        blocks.flat_map(|block| &block.important)
+    };
     let declarations = || {
         let normal = blocks.iter().flat_map(|block| &block.normal);
-        normal.chain(blocks.iter().flat_map(|block| &block.important))
+        normal.chain(important(false)).chain(important(true))
     };
     let initial = Style::INITIAL;
+    let reverts =
+        |declaration: &Declaration| matches!(declaration, Declaration::Wide(_, Wide::Revert));
+    let reverted = declarations().any(reverts).then(|| {
+        compute(
+            parent,
+            &blocks[..built_in],
+            built_in,
+            rem,
+            &mut *find_family,
+        )
+    });
     let source = |property: Property, wide| match wide {
         Wide::Inherit => parent,
         Wide::Unset if property.is_inherited() => parent,
+        Wide::Revert => reverted.as_ref().unwrap_or(&initial),
         Wide::Initial | Wide::Unset => &initial,
     };
     let mut style = Style::inheriting(parent);
@@ -404,6 +461,12 @@ fn compute(
                     FontSize::Length(css::Length::Em(value)) => {
                         (parent.font_size * value, parent.default_size)
                     }
+                    // The usual reason to make the text around it too small to see
+                    // is to close gaps.
+                    FontSize::Unclear if style.font_size <= 1.0 => {
+                        (rem.unwrap_or(Style::INITIAL.font_size), false)
+                    }
+                    FontSize::Unclear => (style.font_size, style.default_size),
                     FontSize::Length(length) => {
                         let rem = rem.unwrap_or(Style::INITIAL.font_size);
                         (px(length, parent.font_size, rem), false)
@@ -495,6 +558,7 @@ fn compute(
             &Declaration::ListStyle(list_style) => style.list_style = list_style,
             &Declaration::Margin(side, margin) => {
                 style.margin[side as usize] = margin.map(length);
+                style.has_unclear_margin[side as usize] = false;
             }
             &Declaration::Padding(side, padding) => style.padding[side as usize] = length(padding),
             &Declaration::BorderWidth(side, width) => {
@@ -504,6 +568,12 @@ fn compute(
                 style.border[side as usize].visible = visible;
             }
             &Declaration::BorderColor(side, color) => style.border[side as usize].color = color,
+            &Declaration::Position(is_absolute) => style.is_absolute = is_absolute,
+            &Declaration::Float(floats) => style.floats = floats,
+            &Declaration::Column(is_column) => style.is_column = is_column,
+            &Declaration::UnclearMargin(side, is_unclear) => {
+                style.has_unclear_margin[side as usize] = is_unclear;
+            }
             &Declaration::Width(width) => style.width = width.map(length),
             &Declaration::MaxWidth(width) => style.max_width = width.map(length),
             &Declaration::Height(height) => style.height = height.map(length),
@@ -526,6 +596,7 @@ fn compute(
     // These are not inherited, but still affect the text of everything inside.
     style.text_decoration.underline |= parent.text_decoration.underline;
     style.text_decoration.line_through |= parent.text_decoration.line_through;
+    style.text_decoration.overline |= parent.text_decoration.overline;
     style.raise += parent.raise;
     style
 }
@@ -546,6 +617,8 @@ fn px(length: css::Length, em: f32, rem: f32) -> f32 {
 #[derive(Default)]
 struct RuleSet {
     blocks: Vec<Declarations>,
+    /// How many of them are not from the page.
+    built_in: u32,
     entries: Vec<Entry>,
     by_id: HashMap<Box<str>, Vec<u32>>,
     by_class: HashMap<Box<str>, Vec<u32>>,
@@ -553,20 +626,44 @@ struct RuleSet {
     other: Vec<u32>,
 }
 
+/// Where a rule is from. Later ones beat those before them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Origin {
+    BuiltIn,
+    /// The page, in an `@layer`. The order of the layers does not count yet.
+    Layer,
+    Page,
+}
+
 /// One selector of a rule.
 struct Entry {
-    selector: Selector,
-    /// Rules of the page beat those of the built-in stylesheet.
-    from_page: bool,
+    selectors: Rc<Vec<Selector>>,
+    /// Its place among them.
+    selector: u32,
+    origin: Origin,
     block: u32,
+}
+
+impl Entry {
+    fn selector(&self) -> &Selector {
+        &self.selectors[self.selector as usize]
+    }
 }
 
 impl RuleSet {
     fn add(&mut self, rules: Vec<css::Rule>, from_page: bool) {
         for rule in rules {
             let block = self.blocks.len() as u32;
+            let origin = match (from_page, rule.declarations.is_layered) {
+                (false, _) => Origin::BuiltIn,
+                (true, true) => Origin::Layer,
+                (true, false) => Origin::Page,
+            };
             self.blocks.push(rule.declarations);
-            for selector in rule.selectors {
+            for (place, selector) in rule.selectors.iter().enumerate() {
+                if selector.is_never {
+                    continue;
+                }
                 let entry = self.entries.len() as u32;
                 match selector.key() {
                     Key::Id(id) => self.by_id.entry(id.into()).or_default(),
@@ -576,11 +673,15 @@ impl RuleSet {
                 }
                 .push(entry);
                 self.entries.push(Entry {
-                    selector,
-                    from_page,
+                    selectors: rule.selectors.clone(),
+                    selector: place as u32,
+                    origin,
                     block,
                 });
             }
+        }
+        if !from_page {
+            self.built_in = self.blocks.len() as u32;
         }
     }
 
@@ -590,8 +691,14 @@ impl RuleSet {
         let id = element
             .attribute(&local_name!("id"))
             .and_then(|id| self.by_id.get(id));
-        let classes = element
-            .classes()
+        // Each of them is looked up, and the same long list can be on many elements.
+        for name in [local_name!("id"), local_name!("class")] {
+            matcher.work(element.attribute(&name).map_or(0, attribute_work));
+        }
+        let classes = (!matcher.is_exhausted()).then(|| element.classes());
+        let classes = classes
+            .into_iter()
+            .flatten()
             .filter_map(|class| self.by_class.get(class));
         let tag = self.by_tag.get(&element.name.local);
 
@@ -601,16 +708,20 @@ impl RuleSet {
             for &index in group {
                 let entry = &self.entries[index as usize];
                 // The built-in ones come first.
-                if entry.from_page && matcher.is_exhausted() {
+                if entry.origin > Origin::BuiltIn && matcher.is_exhausted() {
                     break;
                 }
-                if entry.selector.matches(matcher, node) {
+                if entry.selector().matches(matcher, node) {
                     matcher.work(MATCH_WORK);
-                    let order = (entry.from_page, entry.selector.specificity, index);
+                    let order = (entry.origin, entry.selector().specificity, index);
                     matching.push((order, entry.block));
                 }
             }
         }
+        // A rule can match in several ways, as in `p, .a, p:first-child`. Only the
+        // most important one counts.
+        matching.sort_unstable_by_key(|&(order, block)| (block, Reverse(order)));
+        matching.dedup_by_key(|&mut (_, block)| block);
         matching.sort_unstable();
         matching.into_iter().map(|(_, block)| block).collect()
     }
@@ -806,6 +917,218 @@ mod tests {
     fn long_stylesheets_are_read_to_the_end() {
         let css = "b { margin: 0 } ".repeat(5000) + "p { color: red }";
         assert_eq!(color(&format!("<style>{css}</style><p id=x>")), RED);
+    }
+
+    #[test]
+    fn blocks_that_always_apply_are_read() {
+        let color = |css: &str| {
+            let style = style(&format!("<style>{css}</style><p id=x class=a>"));
+            (style.color.r(), style.color.b())
+        };
+        let rule = "p { color: #f00 }";
+        for (block, applies) in [
+            ("@layer", true),
+            ("@layer a.b", true),
+            ("@layer a; @layer a", true),
+            ("@media all", true),
+            ("@media only screen", true),
+            ("@media print, SCREEN", true),
+            ("@media not print", true),
+            ("@media", true),
+            ("@media print", false),
+            ("@media not all", false),
+            ("@media screen and (min-width: 1px)", false),
+            ("@media (min-width: 1px)", false),
+            (
+                "@supports (display: grid) and (not (-moz-appearance: none))",
+                true,
+            ),
+            ("@supports (--a: b) or (-ms-ime-align: auto)", true),
+            ("@supports not (display: grid)", false),
+            ("@supports selector(a > b)", true),
+            ("@supports selector(:unknown)", false),
+            ("@supports font-tech(a)", false),
+            ("@supports ((((display: flex))))", true),
+            ("@supports display: flex", false),
+            ("@container (width > 1px)", false),
+            ("@layer { @media all { @supports (a: b)", true),
+        ] {
+            let end = "}".repeat(block.matches('{').count());
+            let css = format!("{block} {{ {rule} }} {end} b {{ color: blue }}");
+            assert_eq!(color(&css).0 == 255, applies, "{block}");
+        }
+        // What is not in a layer is more important, whatever comes last.
+        let css = "p { color: #00f } @layer { .a { color: #f00 } }";
+        assert_eq!(color(css), (0, 255));
+        let css = "@layer { .a { color: #f00 } p { color: #00f } }";
+        assert_eq!(color(css), (255, 0));
+        for deep in ["@layer{", "@supports (", "@supports (a:b){"] {
+            let css = deep.repeat(50_000) + rule;
+            assert_eq!(color(&css), (0, 0));
+        }
+    }
+
+    #[test]
+    fn rules_inside_of_others_are_read() {
+        let body = "<div class=a id=i><p id=x class=b></div>";
+        for (css, applies) in [
+            (".a { p { color: #f00 } }", true),
+            (".a { .b { color: #f00 } }", true),
+            (".a { > p { color: #f00 } }", true),
+            (".a { > .c { color: #f00 } }", false),
+            (".b { .a & { color: #f00 } }", true),
+            (".b { &.a { color: #f00 } }", false),
+            (".c, .b { &:first-child { color: #f00 } }", true),
+            (".a { .c, & .b { color: #f00 } }", true),
+            (".a { & { p { color: #f00 } } }", true),
+            (".b { @media screen { color: #f00 } }", true),
+            (".b { @media print { color: #f00 } }", false),
+            (".b { @supports (a: b) { & { color: #f00 } } }", true),
+            (".a { @layer { .b { color: #f00 } } }", true),
+            (".b { &:hover { top: 0 } color: #f00 }", true),
+            (".b { &:hover { color: #f00 } }", false),
+            (".b { *zoom: 1; color: #f00 }", true),
+            (".b { a:hover { top: 0 } color: #f00; b { } }", true),
+            ("& { .b { color: #f00 } }", true),
+            // As important as the most important one around it.
+            ("#i, .c { p { color: #f00 } } .a .b { color: #00f }", true),
+        ] {
+            let style = style(&format!("<style>{css}</style>{body}"));
+            assert_eq!(style.color.r() == 255, applies, "{css}");
+        }
+        for deep in ["a{", "a,b{", "&{", "@media all{"] {
+            let css = deep.repeat(50_000);
+            style(&format!("<style>{css}</style>{body}"));
+        }
+        // Every level doubles the number of ways to match.
+        let css = "p, p {".repeat(15) + "&, & { color: #f00 }";
+        style(&format!("<style>{css}</style><p id=x>"));
+        let many = format!("<style>{css}</style>{}", "<p id=x>".repeat(1000));
+        style(&many);
+    }
+
+    #[test]
+    fn the_address_can_point_to_an_element() {
+        let page = "<style>p:target { color: #f00 } p:not(:target) { color: #00f }</style>\
+            <p id=x>";
+        for (target, red) in [(Some("x"), 255), (Some("y"), 0), (None, 0)] {
+            let mut dom = html::parse(page.as_bytes()).unwrap();
+            dom.target = target.map(str::to_owned);
+            let fonts = Fonts::new("en-US".into(), fontdb::Database::new());
+            let styles = Styles::new(&dom, &HashMap::new(), &fonts);
+            let node = dom.page_nodes().last().unwrap();
+            assert_eq!(styles.get(node).color.r(), red, "{target:?}");
+        }
+    }
+
+    #[test]
+    fn values_that_are_not_supported_do_not_hide_text() {
+        let size = |css: &str| {
+            let page = format!("<div style='font-size: 0'><p id=x style='{css}'>");
+            style(&page).font_size
+        };
+        for css in ["font-size: clamp(1rem, 2vw, 2rem)", "font-size: 2vw"] {
+            assert_eq!(size(css), 16.0, "{css}");
+        }
+        assert_eq!(size("font-size: 0vw"), 0.0);
+        assert_eq!(size(""), 0.0);
+        let margins = |css: &str| {
+            let style = style(&format!("<p id=x style='margin: 1px; {css}'>"));
+            (style.margin[0], style.has_unclear_margin)
+        };
+        let old = Some(Length::Px(1.0));
+        assert_eq!(margins("margin: var(--a)"), (old, [true; 4]));
+        let css = "margin: 0 calc(-1 * var(--a)) 0 calc(var(--a) * 2)";
+        let sides = [false, false, false, true];
+        assert_eq!(margins(css), (Some(Length::Px(0.0)), sides));
+        assert_eq!(margins("margin: var(--a); margin: 2px").1, [false; 4]);
+    }
+
+    #[test]
+    fn a_page_can_go_back_to_the_built_in_style() {
+        let display = |css: &str| style(&format!("<style>{css}</style><p id=x class=a>")).display;
+        let hidden = "p { display: none }";
+        for value in ["revert", "revert-layer", "-webkit-box", "block flow"] {
+            let css = format!("{hidden} .a {{ display: {value} }}");
+            assert!(display(&css).is_block(), "{value}");
+        }
+        for css in [
+            "@layer { p { display: none !important } } p { display: block !important }",
+            "p { display: none !important } @layer { p { display: block } }",
+        ] {
+            assert_eq!(display(css), Display::None, "{css}");
+        }
+    }
+
+    #[test]
+    fn media_attributes_are_read_like_media_rules() {
+        for (media, applies) in [
+            ("screen, projection", true),
+            ("ONLY screen", true),
+            ("not print", true),
+            (" ", true),
+            ("print", false),
+            ("(min-width: 1px)", false),
+        ] {
+            let page = format!("<style media='{media}'>p {{ color: #f00 }}</style><p id=x>");
+            assert_eq!(style(&page).color.r() == 255, applies, "{media}");
+        }
+    }
+
+    #[test]
+    fn rules_inside_of_others_do_not_add_up() {
+        let start = std::time::Instant::now();
+        let many = vec!["a"; 10_000].join(",");
+        for css in [
+            // Each of these is about all the ones around it.
+            format!("a{{{}color:red{}", "&&&&&&&&&&{".repeat(12), "}".repeat(13)),
+            format!(
+                "{}{{{}}}",
+                vec!["a:hover"; 100_000].join(","),
+                "b{}".repeat(3000)
+            ),
+            format!("{many}{{{}}}", "@media{color:red}".repeat(8000)),
+            format!("{many}{{{}}}", "&{color:red}".repeat(8000)),
+            // And these can be read again and again.
+            format!("p{{{}!x}}", "background:a{}".repeat(20_000)),
+            format!("p{{{}!x}}", "font:1px a{}".repeat(20_000)),
+            format!("p{{{}}}", "font-family:a{}".repeat(20_000)),
+        ] {
+            let dom = crate::html::parse(format!("<style>{css}</style><p>x").as_bytes()).unwrap();
+            let sheets = HashMap::new();
+            let _ = Styles::new(&dom, &sheets, &Fonts::none());
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn long_attributes_on_many_elements_end() {
+        for attribute in [
+            format!("style='{}'", "a:b;".repeat(100_000)),
+            format!("class='{}'", "a ".repeat(200_000)),
+            format!("id='{}'", "a".repeat(400_000)),
+        ] {
+            let page = format!("<p><b {attribute}>{}", "<p>x".repeat(3000));
+            let start = std::time::Instant::now();
+            let (_, styles) = styles(&page);
+            assert!(styles.distinct() > 0);
+            assert!(start.elapsed() < std::time::Duration::from_secs(20));
+        }
+    }
+
+    #[test]
+    fn rules_that_match_twice_count_once() {
+        let many = "p, .a, ".repeat(5000);
+        let names = "a, ".repeat(20_000);
+        let page = format!(
+            "<style>{many} .a {{ font-family: {names} serif; color: red }} p {{ color: blue }}\
+             .a {{ font-size: 9px }}</style><p id=x class='a a a'>"
+        );
+        let start = std::time::Instant::now();
+        let style = style(&page);
+        // 10 000 times 20 000 names would take minutes.
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!((style.font_size, style.color), (9.0, Color::rgb(255, 0, 0)));
     }
 
     #[test]
