@@ -143,6 +143,7 @@ dependencies = [
  "ureq",
  "url",
  "winit",
+ "xkbcommon-dl",
  "zune-jpeg",
 ]
 

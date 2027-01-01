@@ -35,5 +35,9 @@ winit = "0.30.13"
 # Pinned because `scaled` is new; see src/decode.rs.
 zune-jpeg = { version = "=0.5.19", default-features = false, features = ["std", "scaled"] }
 
+# Already used by winit, which panics if the library for X11 is missing.
+[target.'cfg(target_os = "linux")'.dependencies]
+xkbcommon-dl = { version = "0.4.2", features = ["x11"] }
+
 [dev-dependencies]
 flate2 = "1.2.0"

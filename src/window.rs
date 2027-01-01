@@ -38,6 +38,8 @@ const LAYOUT_DISTANCE: f32 = 2.0;
 
 /// Opens a window with the page at `url` and returns once it is closed.
 pub fn open(url: Url, client: Client) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    check_libraries()?;
     let event_loop = EventLoop::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let loader = Loader::new(client, move |event| {
@@ -55,6 +57,19 @@ pub fn open(url: Url, client: Client) -> Result<()> {
     };
     event_loop.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
+}
+
+/// Without this library winit would panic instead of giving an error.
+#[cfg(target_os = "linux")]
+fn check_libraries() -> Result<()> {
+    let is_set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    let is_x11 = is_set("DISPLAY") && !is_set("WAYLAND_DISPLAY") && !is_set("WAYLAND_SOCKET");
+    if is_x11 && xkbcommon_dl::x11::xkbcommon_x11_option().is_none() {
+        return Err("libxkbcommon-x11 is missing; on Ubuntu and Debian: \
+            sudo apt install libxkbcommon-x11-0"
+            .into());
+    }
+    Ok(())
 }
 
 struct App {
