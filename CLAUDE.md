@@ -1,0 +1,51 @@
+# batbut
+
+Engine browser ringan yang ditulis sendiri dalam Rust. Nama engine, crate, dan
+binary: **batbut** (huruf kecil). Repo: `git@github.com:batbut/batbut.git`,
+branch `main`, publik.
+
+## Aturan git
+
+- Commit dan PR **tanpa trailer Claude**: jangan tambahkan `Co-Authored-By: Claude`,
+  `Generated with Claude Code`, atau atribusi sejenis.
+- Repo ini memakai format objek **SHA-256**. Ambil dengan `git clone`; kalau
+  harus `git init`, pakai `--object-format=sha256`.
+- Repo publik: jangan commit tangkapan layar atau berkas yang memuat data pribadi.
+
+## Compile, test, dan rilis
+
+Semuanya berjalan di GitHub Actions lewat `.github/workflows/ci.yml`:
+
+- Setiap push ke `main` dan setiap PR: `cargo fmt --check`, `cargo clippy`, dan
+  `cargo test` di Windows, Linux, dan macOS.
+- Rilis: naikkan `version` di `Cargo.toml` (dan `Cargo.lock`), lalu push ke `main`.
+  Jika tag `v<version>` belum ada, workflow membuat binary tiga platform, tag,
+  dan GitHub Release. Jangan membuat tag secara manual.
+- Versi `0.x` dirilis sebagai pre-release.
+- `actions/checkout` minimal v6.0.3, karena versi lama gagal di repo SHA-256.
+
+## Arah desain
+
+Target: web berbasis dokumen (Wikipedia, blog, berita, dokumentasi), bukan
+kompatibilitas penuh dengan Chromium. Prioritasnya hemat memori dan CPU.
+
+- Buat sendiri: DOM, cascade style, layout, paint, manajemen tab.
+- Pakai library: `html5ever`, `cssparser`, `rustls`, `cosmic-text`, `tiny-skia`,
+  QuickJS. Jangan menulis TLS atau kriptografi sendiri.
+- DOM disimpan dalam arena dengan indeks `u32`, bukan pointer per node.
+- Style hasil hitungan dipakai bersama oleh elemen yang sama.
+- Gambar di-decode sesuai ukuran tampil, hanya saat dekat layar.
+- Gambar ulang hanya saat ada perubahan; layout dihitung inkremental.
+
+## Tahapan
+
+1. HTML lokal → DOM → layout blok → jendela
+2. Cascade CSS, box model, teks inline
+3. HTTP/HTTPS, gambar, cache
+4. Scroll, link, riwayat, form
+5. Flexbox, tabel, position, grid
+6. QuickJS, API DOM, event loop
+7. Tab, proses terpisah, sandbox
+8. Web Platform Tests dan benchmark RAM/CPU
+
+Status: kerangka proyek dan CI sudah ada; tahap 1 belum dimulai.

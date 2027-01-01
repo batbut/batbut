@@ -1,0 +1,13 @@
+[package]
+name = "batbut"
+version = "0.0.1"
+edition = "2024"
+description = "Lightweight browser engine"
+license-file = "LICENSE"
+repository = "https://github.com/batbut/batbut"
+publish = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
