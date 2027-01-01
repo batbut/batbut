@@ -347,7 +347,9 @@ fn read_file(url: Url, kind: Kind) -> Result<Response, Error> {
         return refuse("this is not the address of a file");
     };
     let file = fs::File::open(&path)?;
-    let mut body = Vec::new();
+    // Growing step by step would take up to three times the memory for a moment.
+    let length = file.metadata()?.len().min(kind.max_size());
+    let mut body = Vec::with_capacity(length as usize + 1);
     file.take(kind.max_size() + 1).read_to_end(&mut body)?;
     if body.len() as u64 > kind.max_size() {
         return refuse("the file is too large");

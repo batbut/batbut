@@ -68,6 +68,22 @@ Setiap tahap harus menjaga kedua janji, ringan dan aman:
 | 7 | Tab lama dibekukan lalu dibuang sesuai anggaran memori | Setiap tab di proses terpisah dengan sandbox |
 | 8 | Benchmark RAM dan CPU melawan Edge | Fuzzing untuk parser HTML, CSS, dan gambar |
 
+## Seberapa ringan
+
+Diukur pada binary rilis Windows, dari mulai sampai halaman tampil dan CPU diam.
+Median dari 10 kali, jendela 800×600, Intel Core i7-3520M (2012), Windows 11:
+
+| Halaman lokal | v0.2.1 | v0.3.0 |
+|---|---|---|
+| Artikel pendek: CPU | 0,34 detik | 0,18 detik |
+| Artikel pendek: memori privat | 5,1 MB | 4,9 MB |
+| HTML 1,2 MB: CPU | 1,12 detik | 0,27 detik |
+| HTML 1,2 MB: memori privat | 21,2 MB | 12,4 MB |
+
+Penghematannya dari dua hal: hanya font yang dipakai yang dibuka, dan layout
+berhenti sedikit di bawah layar. Kedua halaman tanpa gambar. Perbandingan dengan
+browser lain menyusul di tahap 8, saat fiturnya sudah lebih setara.
+
 ## Yang sudah didukung
 
 - **HTML:** parsing HTML5 lengkap, termasuk yang tidak rapi, lewat `html5ever`.

@@ -47,6 +47,9 @@ pub struct Page {
     missing_sheets: usize,
     /// Images that are being loaded.
     pending: HashSet<NodeId>,
+    /// What each image was last loaded for. Without this, a server that sends
+    /// another image each time could keep us loading.
+    loaded_for: HashMap<NodeId, [Option<u32>; 6]>,
 }
 
 /// What an event changed.
@@ -75,6 +78,7 @@ impl Page {
             sheets: HashMap::new(),
             missing_sheets: 0,
             pending: HashSet::new(),
+            loaded_for: HashMap::new(),
         }
     }
 
@@ -252,7 +256,9 @@ impl Page {
             }) => {
                 let (width, height) = decode::target(*size, (image.width, image.height));
                 // A few pixels do not matter.
-                bitmap.width < width - width / 16 || bitmap.height < height - height / 16
+                let is_smaller =
+                    bitmap.width < width - width / 16 || bitmap.height < height - height / 16;
+                is_smaller && self.loaded_for.get(&image.node) != Some(&image.sizing.bits())
             }
         }
     }
@@ -265,6 +271,7 @@ impl Page {
             if !self.pending.insert(image.node) {
                 continue;
             }
+            self.loaded_for.insert(image.node, image.sizing.bits());
             let address = images::source(&self.dom, image.node).unwrap_or_default();
             let Ok(url) = self.base.join(address) else {
                 self.loader.deliver(Event::Image(vec![image.node], None));

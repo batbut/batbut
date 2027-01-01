@@ -402,6 +402,7 @@ mod tests {
     use super::*;
 
     const PHOTO: &[u8] = include_bytes!("../tests/images/photo.jpg");
+    const PROGRESSIVE: &[u8] = include_bytes!("../tests/images/progressive.jpg");
     const LOSSLESS: &[u8] = include_bytes!("../tests/images/lossless.webp");
     const LOSSY: &[u8] = include_bytes!("../tests/images/lossy.webp");
     const TRANSPARENT: &[u8] = include_bytes!("../tests/images/transparent.webp");
@@ -457,7 +458,7 @@ mod tests {
         let png = encode_png(lossless.size, png::ColorType::Rgb, &rgb);
         assert_eq!(full(&png).unwrap(), lossless);
 
-        for file in [PHOTO, LOSSY] {
+        for file in [PHOTO, PROGRESSIVE, LOSSY] {
             let (_, average) = difference(&full(file).unwrap().bitmap, &lossless.bitmap);
             assert!(average < 5.0, "{average}");
         }
@@ -473,10 +474,12 @@ mod tests {
         for shrink in [2.0, 5.5, 11.0, 22.0] {
             let small = |(width, height): Size| (width as f32 / shrink, height as f32 / shrink);
             let expected = decode(LOSSLESS, small).unwrap();
-            let photo = decode(PHOTO, small).unwrap();
-            assert_eq!(photo.size, (102, 70));
-            let (_, average) = difference(&photo.bitmap, &expected.bitmap);
-            assert!(average < 5.0, "{shrink}: {average}");
+            for file in [PHOTO, PROGRESSIVE] {
+                let photo = decode(file, small).unwrap();
+                assert_eq!(photo.size, (102, 70));
+                let (_, average) = difference(&photo.bitmap, &expected.bitmap);
+                assert!(average < 5.0, "{shrink}: {average}");
+            }
         }
     }
 
@@ -618,7 +621,16 @@ mod tests {
     fn broken_files_do_no_harm() {
         let png = encode_png((20, 20), png::ColorType::Rgb, &[200; 1200]);
         let gif = encode_gif((9, 9), gif::Frame::from_indexed_pixels(9, 9, [1; 81], None));
-        for file in [PHOTO, LOSSLESS, LOSSY, TRANSPARENT, ANIMATED, &png, &gif] {
+        for file in [
+            PHOTO,
+            PROGRESSIVE,
+            LOSSLESS,
+            LOSSY,
+            TRANSPARENT,
+            ANIMATED,
+            &png,
+            &gif,
+        ] {
             // Cut off anywhere.
             for length in (0..file.len()).step_by(file.len() / 40 + 1) {
                 full(&file[..length]);

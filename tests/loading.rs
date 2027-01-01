@@ -448,6 +448,48 @@ fn images_are_loaded_near_the_window() {
 }
 
 #[test]
+fn images_that_keep_changing_are_not_loaded_forever() {
+    let wide = {
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, 1000, 10);
+        encoder.set_color(png::ColorType::Grayscale);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0; 10_000]).unwrap();
+        writer.finish().unwrap();
+        file
+    };
+    let count = Mutex::new(0);
+    let server = Server::start(move |path, _| {
+        if path == "/" {
+            return answer(
+                "200 OK",
+                &["Content-Type: text/html"],
+                b"<img src=a width=50>",
+            );
+        }
+        *count.lock().unwrap() += 1;
+        let body = if *count.lock().unwrap() == 1 {
+            IMAGE
+        } else {
+            &wide
+        };
+        answer("200 OK", &["Cache-Control: no-store"], body)
+    });
+    let mut view = View::open(server.url("/"));
+    view.wait_for_content();
+    let layout = view.lay_out();
+    view.page.update_images(&layout, 0.0, 600.0);
+    view.wait_for_images(1);
+    let layout = view.lay_out();
+    view.page.forget_images();
+    view.page.update_images(&layout, 0.0, 600.0);
+    view.wait_for_images(1);
+    view.page.update_images(&layout, 0.0, 600.0);
+    assert!(view.is_idle());
+    assert_eq!(server.paths(), ["/", "/a", "/a"]);
+}
+
+#[test]
 fn other_kinds_of_files_are_shown_too() {
     let text = format!("<b>not bold</b>\n{}", "\u{e9}\n".repeat(5000));
     let server = files(&[
