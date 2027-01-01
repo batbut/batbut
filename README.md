@@ -79,7 +79,7 @@ tahap 7 selesai, karena belum ada sandbox.
 | 4 | Klik link, riwayat, form, pilih dan salin teks (scroll sudah jadi lebih dulu) | Bisa menjelajah antarhalaman | |
 | 4b | `batbut --tui`: menjelajah di dalam terminal | Tiga artikel yang saling bertaut bisa dibaca di terminal Windows, Linux, dan macOS | |
 | 5 | Flexbox, tabel, position, grid, `var()`, `calc()`, `@media` | Wikipedia terbaca baik | |
-| 6 | Mesin JavaScript tanpa JIT, dipilih dari [hasil pengukuran](https://github.com/batbut/riset/tree/main/eksperimen/04-mesin-javascript), API DOM, event loop | Situs dengan JavaScript ringan berfungsi | |
+| 6 | Mesin JavaScript tanpa JIT, dipilih dari hasil pengukuran sendiri, API DOM, event loop | Situs dengan JavaScript ringan berfungsi | |
 | 7 | Tab, proses terpisah, sandbox | Satu tab crash, yang lain tetap hidup | |
 | 8 | Web Platform Tests dan benchmark RAM/CPU | Ada angka pembanding dengan Edge dan alat agen AI lain | |
 
@@ -104,8 +104,7 @@ Setiap tahap harus menjaga kedua janji, ringan dan aman:
 Banyak aplikasi Windows menampilkan isinya lewat WebView2. batbut ingin bisa menggantikannya, dimulai dari aplikasi
 yang isinya dokumen. Caranya sudah terbukti: aplikasi WebView2 kecil yang tidak diubah menampilkan halaman lewat
 batbut, hanya dengan [pengaturan resmi Windows](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/webview2-idl)
-([percobaan dan angkanya](https://github.com/batbut/riset/tree/main/eksperimen/03-pengganti-webview2)). Yang belum ada
-adalah sisa kemampuannya.
+(percobaan dan angkanya akan diterbitkan bersama artikelnya). Yang belum ada adalah sisa kemampuannya.
 
 | Langkah | Yang dikerjakan | Tanda selesai | Sesudah tahap |
 |---|---|---|---|

@@ -114,8 +114,9 @@ gaya bawaan browser ada di `ua.css`.
 
 ## Tahapan
 
-Hasil riset, desain, eksperimen, dan naskah artikel disimpan di repo terpisah:
-`git@github.com:batbut/riset.git`.
+Hasil riset, desain, eksperimen, dan naskah artikel disimpan di repo privat
+`git@github.com:batbut/riset.git`, yang juga menjadi kendali proyek: repo ini di-clone
+di dalam foldernya. Jangan menautkan ke sana dari berkas publik.
 
 Daftar tahap dan statusnya ada di `README.md`. Perbarui di sana setiap kali satu
 tahap selesai, termasuk bagian "Yang sudah didukung", dan naikkan versi minor
