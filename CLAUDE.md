@@ -82,7 +82,7 @@ gaya bawaan browser ada di `ua.css`.
   jaringan sendiri. Agent yang mendapat jawaban yang menentukan `is_local`, bukan
   nama situsnya. Halaman dari server lokal tidak pernah disimpan di cache.
 - Semua yang bisa dibuat besar oleh halaman harus punya batas dan tes: `MAX_PARTS`
-  (`css.rs`), `MAX_WORK` (`selector.rs`), `MAX_STYLESHEET_TEXT` dan
+  (`html.rs` dan `css.rs`), `MAX_WORK` (`selector.rs`), `MAX_STYLESHEET_TEXT` dan
   `MAX_STYLESHEET_TIME` (`page.rs`), `MAX_WAITING_PIXELS` (`loader.rs`),
   `MAX_PARAGRAPH`, `MAX_SPANS`, dan `MAX_SAVED_BLOCKS` (`layout.rs`), `MAX_LAYERS`
   dan `MAX_GLYPH_BYTES` (`paint.rs`). Kalau batasnya tercapai, sisa halaman tampil

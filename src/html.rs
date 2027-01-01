@@ -1,38 +1,125 @@
 //! Turns HTML into a [`Dom`], using html5ever for the parsing rules.
 
 use std::borrow::Cow;
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::io::{self, Read};
 
 use html5ever::interface::{
     AppendNode, AppendText, ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink,
 };
+use html5ever::tendril::fmt::UTF8;
+use html5ever::tendril::stream::Utf8LossyDecoder;
 use html5ever::tendril::{StrTendril, TendrilSink};
-use html5ever::tree_builder::TreeBuilderOpts;
-use html5ever::{Attribute, LocalName, Namespace, ParseOpts, QualName, parse_document};
+use html5ever::tokenizer::{BufferQueue, Token, TokenSink, TokenSinkResult, Tokenizer};
+use html5ever::tree_builder::{TreeBuilder, TreeBuilderOpts};
+use html5ever::{Attribute, LocalName, Namespace, QualName, TokenizerResult};
 
 use crate::dom::{Dom, Element, NodeData, NodeId};
 
+/// Most nodes and attributes a document can have; the rest of it is left out. The
+/// parser opens unclosed formatting tags again in every paragraph, so a file of
+/// 50 KB could otherwise ask for gigabytes.
+const MAX_PARTS: usize = 2_000_000;
+
 /// Parses a whole document. The input is read in pieces and treated as UTF-8;
 /// like in every browser, malformed HTML is repaired rather than rejected.
-pub fn parse(mut input: impl Read) -> io::Result<Dom> {
-    let options = ParseOpts {
-        tree_builder: TreeBuilderOpts {
-            // There is no JavaScript yet, so <noscript> has to be shown.
-            scripting_enabled: false,
-            ..Default::default()
-        },
+pub fn parse(input: impl Read) -> io::Result<Dom> {
+    parse_up_to(MAX_PARTS, input)
+}
+
+fn parse_up_to(max_parts: usize, mut input: impl Read) -> io::Result<Dom> {
+    let options = TreeBuilderOpts {
+        // There is no JavaScript yet, so <noscript> has to be shown.
+        scripting_enabled: false,
         ..Default::default()
     };
-    parse_document(Sink::default(), options)
-        .from_utf8()
-        .read_from(&mut input)
+    let builder = Limited {
+        builder: TreeBuilder::new(Sink::default(), options),
+        max_parts,
+    };
+    let parser = Parser {
+        tokenizer: Tokenizer::new(builder, Default::default()),
+        input: BufferQueue::default(),
+    };
+    Utf8LossyDecoder::new(parser).read_from(&mut input)
+}
+
+/// Like the parser of html5ever, but with a limit.
+struct Parser {
+    tokenizer: Tokenizer<Limited>,
+    input: BufferQueue,
+}
+
+impl TendrilSink<UTF8> for Parser {
+    type Output = Dom;
+
+    fn process(&mut self, text: StrTendril) {
+        if self.tokenizer.sink.is_full() {
+            return;
+        }
+        self.input.push_back(text);
+        // It also stops after every script, for browsers that run them.
+        while !matches!(self.tokenizer.feed(&self.input), TokenizerResult::Done) {}
+    }
+
+    fn error(&mut self, _message: Cow<'static, str>) {}
+
+    fn finish(self) -> Dom {
+        self.tokenizer.end();
+        self.tokenizer.sink.builder.sink.finish()
+    }
+}
+
+/// Builds the tree until the document has too many parts. One tag can add as many
+/// as there already are, so this looks at every one.
+struct Limited {
+    builder: TreeBuilder<NodeId, Sink>,
+    max_parts: usize,
+}
+
+impl Limited {
+    fn is_full(&self) -> bool {
+        self.builder.sink.parts.get() >= self.max_parts
+    }
+}
+
+impl TokenSink for Limited {
+    type Handle = NodeId;
+
+    fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<NodeId> {
+        if self.is_full() && !matches!(token, Token::EOFToken) {
+            return TokenSinkResult::Continue;
+        }
+        self.builder.process_token(token, line)
+    }
+
+    fn end(&self) {
+        self.builder.end();
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.builder
+            .adjusted_current_node_present_but_not_in_html_namespace()
+    }
 }
 
 /// Receives tree operations from the parser.
 #[derive(Default)]
 struct Sink {
     dom: RefCell<Dom>,
+    /// Nodes and attributes made so far.
+    parts: Cell<usize>,
+}
+
+impl Sink {
+    fn create(&self, data: NodeData) -> NodeId {
+        let attributes = match &data {
+            NodeData::Element(element) => element.attributes.len(),
+            _ => 0,
+        };
+        self.parts.set(self.parts.get() + 1 + attributes);
+        self.dom.borrow_mut().create(data)
+    }
 }
 
 #[derive(Debug)]
@@ -82,17 +169,15 @@ impl TreeSink for Sink {
         attributes: Vec<Attribute>,
         _flags: ElementFlags,
     ) -> NodeId {
-        self.dom
-            .borrow_mut()
-            .create(NodeData::Element(Element { name, attributes }))
+        self.create(NodeData::Element(Element { name, attributes }))
     }
 
     fn create_comment(&self, _text: StrTendril) -> NodeId {
-        self.dom.borrow_mut().create(NodeData::Comment)
+        self.create(NodeData::Comment)
     }
 
     fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> NodeId {
-        self.dom.borrow_mut().create(NodeData::Comment)
+        self.create(NodeData::Comment)
     }
 
     fn append(&self, parent: &NodeId, child: NodeOrText<NodeId>) {
@@ -233,6 +318,38 @@ mod tests {
     fn replaces_invalid_utf8() {
         let dom = parse(&b"<title>a\xffb</title>"[..]).unwrap();
         assert_eq!(dom.title().as_deref(), Some("a\u{fffd}b"));
+    }
+
+    /// Nodes and attributes in the whole document.
+    fn parts(dom: &Dom) -> usize {
+        let nodes = std::iter::successors(Some(Dom::DOCUMENT), |&id| dom.next(id, true));
+        let parts = nodes.map(|id| match &dom.node(id).data {
+            NodeData::Element(element) => 1 + element.attributes.len(),
+            _ => 1,
+        });
+        parts.sum()
+    }
+
+    #[test]
+    fn reopened_tags_do_not_fill_the_memory() {
+        // Every <p> opens all the tags before it again.
+        let tags: String = (0..1000).map(|i| format!("<b id={i}>")).collect();
+        let attributes: String = (0..3000).map(|i| format!(" a{i}")).collect();
+        for open in [tags, format!("<b{attributes}>")] {
+            let html = format!("<p>{open}{}", "<p>a".repeat(3000));
+            let parts = parts(&parse_up_to(100_000, html.as_bytes()).unwrap());
+            assert!((100_000..110_000).contains(&parts), "{parts}");
+        }
+    }
+
+    #[test]
+    fn pieces_do_not_change_the_document() {
+        // Longer than one read, with a character and a tag across the border.
+        for length in 4080..4100 {
+            let text = "a".repeat(length);
+            let expected = format!(r#"body[p["{text}é>b" i["c"]]]"#);
+            assert_eq!(body(&format!("<p>{text}é>b<i id='>'>c</i>")), expected);
+        }
     }
 
     #[test]
