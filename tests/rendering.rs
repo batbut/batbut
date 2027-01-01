@@ -751,6 +751,23 @@ fn broken_images_become_text_of_their_own() {
 }
 
 #[test]
+fn images_that_fail_later_give_the_same_page() {
+    for html in [
+        "<div style='background:red'><img src=x></div><p>text",
+        "a<div style='border:1px solid'><div style='background:red'><img src=x></div></div>b",
+        "<div style='background:red'><p style='background:lime'><img src=x></p>a</div>b",
+    ] {
+        let mut page = Page::new(html);
+        let mut layout = page.lay_out(800, 1.0);
+        let image = layout.images[0].node;
+        page.images.insert(image, Image::Failed);
+        assert!(layout.rewind(&HashSet::from([image])));
+        page.extend(&mut layout, f32::INFINITY);
+        assert_same_layout(&layout, &page.lay_out(800, 1.0));
+    }
+}
+
+#[test]
 fn an_image_that_failed_does_not_split_the_line_below_the_text() {
     let mut page = Page::new("<u>aa<img src=x>bb</u>");
     let image = page.lay_out(800, 1.0).images[0].node;
@@ -1021,6 +1038,26 @@ fn large_glyphs_do_not_fill_the_memory() {
     let images = glyphs.image_cache.values().flatten();
     let bytes: usize = images.map(|image| image.data.len()).sum();
     assert!(bytes <= 16 << 20, "{bytes}");
+}
+
+#[test]
+fn extreme_sizes_do_not_hide_the_rest_of_the_page() {
+    let image = "<img src=x width=0.000000000000000000000000000001 height=1000000000
+        style='width:100px;height:auto'><p>after";
+    let line = "<p style='font:1000px/1000000 serif'>a<br>b<br>c</p>
+        <p style='border-top:1px solid'>after";
+    let wide =
+        "<div style='margin-left:-1000000px'>".repeat(3000) + "<img src=x width=5 height=5>after";
+    for html in [image, line, &wide] {
+        let mut page = Page::new(html);
+        let layout = page.lay_out(800, 1.0);
+        assert!(layout.is_complete(), "{html}");
+        assert!(layout.height.is_finite(), "{html}");
+        assert_eq!(lines(html, 800).last().unwrap().1, 5, "{html}");
+        for scroll in [0, 1_000_000, u32::MAX] {
+            page.paint(&layout, 100, 100, scroll);
+        }
+    }
 }
 
 #[test]

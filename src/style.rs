@@ -24,7 +24,7 @@ const MAX_FONT_SIZE: f32 = 1000.0;
 /// of 16 pixels. That stops as soon as a page sets a font size of its own.
 const MONOSPACE_SCALE: f32 = 13.0 / 16.0;
 /// Far beyond any real page, but small enough for exact pixel arithmetic.
-const MAX_LENGTH: f32 = 1_000_000.0;
+pub(crate) const MAX_LENGTH: f32 = 1_000_000.0;
 /// How much work it counts as if a rule applies to an element, because it has to
 /// be sorted and remembered then.
 const MATCH_WORK: usize = 10;

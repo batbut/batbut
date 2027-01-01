@@ -6,6 +6,7 @@ use std::sync::Arc;
 use html5ever::local_name;
 
 use crate::dom::{Dom, NodeData, NodeId};
+use crate::style::MAX_LENGTH;
 
 /// Everything known about the images of a page so far. Those that are not loaded
 /// yet are not in here.
@@ -160,7 +161,8 @@ impl Sizing {
                 width = height * ratio;
             }
         }
-        (width, height)
+        // Extreme proportions make one side endless.
+        (width.min(MAX_LENGTH), height.min(MAX_LENGTH))
     }
 }
 

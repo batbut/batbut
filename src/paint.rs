@@ -4,7 +4,7 @@ use cosmic_text::{Color, SwashCache, SwashImage};
 
 use crate::fonts::Fonts;
 use crate::images::{Bitmap, Image, Images};
-use crate::layout::{ImageBox, Layout, Rect};
+use crate::layout::{ImageBox, Layout, MAX_POSITION, Rect, pixel};
 
 pub(crate) const WHITE: u32 = 0x00FF_FFFF;
 
@@ -41,7 +41,7 @@ pub fn paint(
         glyph_images.image_cache.clear();
     }
     let most = MAX_LAYERS * pixels.len();
-    let scroll = scroll as i32;
+    let scroll = scroll.min(MAX_POSITION as u32) as i32;
     pixels.fill(blend(WHITE, layout.background));
     let mut painted = 0;
     for rect in &layout.rects {
@@ -89,7 +89,7 @@ pub fn paint(
         let area = area.min(pixels.len()).max(MIN_GLYPH_AREA);
         for &glyph in layout.glyphs(run) {
             // Parts of a glyph can be to the left of where it starts.
-            if glyph.x - 2.0 * run.size >= width as f32 {
+            if glyph.x - 2.0 * run.size >= width as f32 || glyph.x < -MAX_POSITION {
                 continue;
             }
             if painted >= most {
@@ -166,11 +166,11 @@ fn fill(pixels: &mut [u32], width: u32, rect: &Rect) -> usize {
 /// Draws `bitmap`, stretched to the size of `place` if it has another. Returns
 /// the number of pixels that were painted.
 fn draw(pixels: &mut [u32], width: usize, place: &ImageBox, scroll: i32, bitmap: &Bitmap) -> usize {
-    let left = place.left.round() as i32;
-    let top = place.top.round() as i32 - scroll;
+    let left = pixel(place.left);
+    let top = pixel(place.top) - scroll;
     // At least one pixel, so that no division below is by zero.
-    let columns = (place.width.round() as i32).max(1);
-    let rows = (place.height.round() as i32).max(1);
+    let columns = pixel(place.width).max(1);
+    let rows = pixel(place.height).max(1);
     if bitmap.width == 0 || bitmap.height == 0 {
         return 0;
     }

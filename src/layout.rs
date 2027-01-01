@@ -36,6 +36,8 @@ const MAX_WORD: usize = 1000;
 const MAX_SPANS: usize = 10_000;
 /// For all checkpoints together, since each has a copy of the blocks around it.
 const MAX_SAVED_BLOCKS: usize = 1 << 16;
+/// Nothing is drawn further from the top of the page than this many pixels.
+pub(crate) const MAX_POSITION: f32 = 1e9;
 const ZERO_WIDTH_SPACE: char = '\u{200B}';
 
 /// Stands in for an image between text. This is what Unicode has it for.
@@ -114,6 +116,16 @@ pub struct Rect {
     pub right: i32,
     pub bottom: i32,
     pub color: Color,
+}
+
+impl Rect {
+    const EMPTY: Self = Self {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        color: Color::rgba(0, 0, 0, 0),
+    };
 }
 
 /// A line of text, or the marker of a list item.
@@ -214,7 +226,7 @@ impl Layout {
                     x: 0.0,
                     width: width as f32,
                     top: Some(0.0),
-                    rects: 0,
+                    rects: 0..0,
                     next_ordinal: 1,
                     marker: None,
                 }],
@@ -253,6 +265,10 @@ impl Layout {
         self.images.truncate(checkpoint.images);
         self.paragraphs.truncate(checkpoint.paragraphs);
         self.position = checkpoint.position;
+        // Blocks that had no content yet may turn out to be empty this time.
+        for block in self.position.blocks.iter().filter(|b| b.top.is_none()) {
+            self.rects[block.rects.clone()].fill(Rect::EMPTY);
+        }
         true
     }
 
@@ -450,7 +466,7 @@ struct Block {
     /// everything before that end up above this block.
     top: Option<f32>,
     /// Where this block's background and borders go in the list of rects.
-    rects: usize,
+    rects: Range<usize>,
     /// Number of the next list item in here.
     next_ordinal: i32,
     /// Shown next to the first line.
@@ -677,7 +693,11 @@ impl<'a> Flow<'a> {
         self.layout.position.content += 1;
 
         let scale = self.layout.position.scale;
-        let rects = self.layout.rects.len();
+        // Parents are painted before their children, so the place for this
+        // block's rects is taken now and filled in once its height is known.
+        let first = self.layout.rects.len();
+        let rects = first..first + self.decorations(node, style).count();
+        self.layout.rects.resize(rects.end, Rect::EMPTY);
         let parent = self.block();
         let resolve = |length| match length {
             Length::Px(px) => px * scale,
@@ -748,20 +768,6 @@ impl<'a> Flow<'a> {
         };
         self.layout.position.blocks.push(block);
 
-        // Parents are painted before their children, so the place for this
-        // block's rects is taken now and filled in once its height is known.
-        let count = self.decorations(node, style).count();
-        self.layout.rects.extend(std::iter::repeat_n(
-            Rect {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-                color: Color::rgba(0, 0, 0, 0),
-            },
-            count,
-        ));
-
         self.layout.position.margin.add(margin_top);
         let edge = border(Side::Top) + padding_top;
         if edge > 0.0 {
@@ -822,12 +828,12 @@ impl<'a> Flow<'a> {
     fn fill_rects(&mut self, index: usize) {
         let block = &self.layout.position.blocks[index];
         let style = self.styles.get(block.node);
-        let first = block.rects;
+        let first = block.rects.start;
         let whole = Rect {
-            left: block.outer.0.round() as i32,
-            top: block.top.unwrap_or_default().round() as i32,
-            right: (block.outer.0 + block.outer.1).round() as i32,
-            bottom: self.layout.height.round() as i32,
+            left: pixel(block.outer.0),
+            top: pixel(block.top.unwrap_or_default()),
+            right: pixel(block.outer.0 + block.outer.1),
+            bottom: pixel(self.layout.height),
             color: style.background_color,
         };
         let sides: Vec<_> = self.decorations(block.node, style).collect();
@@ -1290,12 +1296,12 @@ impl Layout {
 
         let size = glyphs[0].font_size;
         let mut add = |top: f32, height: f32, color| {
-            let top = (baseline + size * top).round() as i32;
+            let top = pixel(baseline + size * top);
             self.rects.push(Rect {
-                left: (x + left).round() as i32,
+                left: pixel(x + left),
                 top,
-                right: (x + right).round() as i32,
-                bottom: top + (size * height).round().max(1.0) as i32,
+                right: pixel(x + right),
+                bottom: top + pixel(size * height).max(1),
                 color,
             });
         };
@@ -1368,6 +1374,12 @@ fn sizing(element: &Element, style: &Style, available: f32, scale: f32) -> Sizin
             .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
         scale,
     }
+}
+
+/// The nearest whole pixel. Extreme sizes can add up to more than an `i32` holds,
+/// so this keeps enough room to add and subtract.
+pub(crate) fn pixel(position: f32) -> i32 {
+    position.round().clamp(-MAX_POSITION, MAX_POSITION) as i32
 }
 
 /// In whole device pixels, and never so thin that it disappears.
