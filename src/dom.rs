@@ -9,9 +9,16 @@ use std::num::NonZeroU32;
 use html5ever::tendril::StrTendril;
 use html5ever::{Attribute, LocalName, QualName, local_name, ns};
 
-/// Index of a node in its [`Dom`]. Never zero, so `Option<NodeId>` is 4 bytes.
+/// Number of a node in its [`Dom`]. Never zero, so `Option<NodeId>` is 4 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeId(NonZeroU32);
+
+impl NodeId {
+    /// Position in a list with one entry per node.
+    pub fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+}
 
 #[derive(Debug)]
 pub struct Node {
@@ -61,11 +68,29 @@ impl Dom {
     pub const DOCUMENT: NodeId = NodeId(NonZeroU32::MIN);
 
     pub fn node(&self, id: NodeId) -> &Node {
-        &self.nodes[id.0.get() as usize - 1]
+        &self.nodes[id.index()]
     }
 
     pub(crate) fn node_mut(&mut self, id: NodeId) -> &mut Node {
-        &mut self.nodes[id.0.get() as usize - 1]
+        &mut self.nodes[id.index()]
+    }
+
+    /// Number of nodes, including ones that are not in the tree.
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The node after `id` in document order, going into its children only if
+    /// `descend` is set.
+    pub fn next(&self, id: NodeId, descend: bool) -> Option<NodeId> {
+        if let Some(child) = self.node(id).first_child.filter(|_| descend) {
+            return Some(child);
+        }
+        let mut node = self.node(id);
+        while node.next_sibling.is_none() {
+            node = self.node(node.parent?);
+        }
+        node.next_sibling
     }
 
     /// Adds a node that is not in the tree yet.
@@ -189,9 +214,16 @@ impl Dom {
 }
 
 impl Element {
-    pub fn has_attribute(&self, name: &LocalName) -> bool {
+    pub fn attribute(&self, name: &LocalName) -> Option<&str> {
         self.attributes
             .iter()
-            .any(|attribute| attribute.name.local == *name)
+            .find(|attribute| attribute.name.local == *name)
+            .map(|attribute| &*attribute.value)
+    }
+
+    pub fn classes(&self) -> impl Iterator<Item = &str> {
+        self.attribute(&local_name!("class"))
+            .unwrap_or_default()
+            .split_ascii_whitespace()
     }
 }

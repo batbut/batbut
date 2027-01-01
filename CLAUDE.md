@@ -35,9 +35,10 @@ Target: web berbasis dokumen (Wikipedia, blog, berita, dokumentasi), bukan
 kompatibilitas penuh dengan Chromium. Prioritasnya hemat memori dan CPU.
 
 - Buat sendiri: DOM, cascade style, layout, paint, manajemen tab.
-- Pakai library: `html5ever`, `cosmic-text`, `winit`, dan `softbuffer` (sudah
-  dipakai), lalu `cssparser`, `tiny-skia`, `rustls`, dan QuickJS saat tahapnya
-  tiba. Jangan menulis TLS atau kriptografi sendiri.
+- Pakai library: `html5ever`, `cssparser`, `cosmic-text`, `winit`, dan
+  `softbuffer` (sudah dipakai), lalu `rustls`, QuickJS, dan `tiny-skia` saat
+  dibutuhkan (kotak biasa cukup digambar langsung). Jangan menulis TLS atau
+  kriptografi sendiri.
 - DOM disimpan dalam arena dengan indeks `u32`, bukan pointer per node.
 - Style hasil hitungan dipakai bersama oleh elemen yang sama.
 - Gambar di-decode sesuai ukuran tampil, hanya saat dekat layar.
@@ -45,9 +46,13 @@ kompatibilitas penuh dengan Chromium. Prioritasnya hemat memori dan CPU.
 
 ## Kode
 
-Alur: `html.rs` → `dom.rs` → `style.rs` + `layout.rs` → `paint.rs` → `window.rs`.
+Alur: `html.rs` → `dom.rs` → `style.rs` → `layout.rs` → `paint.rs` → `window.rs`.
+CSS dibaca `css.rs`, selector dicocokkan `selector.rs`, dan gaya bawaan browser
+ada di `ua.css`.
 
-- Jalankan: `cargo run -- tests/pages/article.html`.
+- Jalankan: `cargo run -- tests/pages/styled.html`.
+- Menambah properti CSS: `Property`, `Declaration`, dan `longhand` di `css.rs`,
+  lalu `Style` dan `compute` di `style.rs`.
 - Tes layout (`tests/rendering.rs`) memakai font Ahem yang tiap glyph-nya kotak
   1em, jadi posisi bisa diperiksa persis tanpa bergantung pada font sistem.
 - Telusuri DOM dengan loop, bukan rekursi, supaya halaman yang bersarang sangat
@@ -56,22 +61,17 @@ Alur: `html.rs` → `dom.rs` → `style.rs` + `layout.rs` → `paint.rs` → `wi
 
 ## Tahapan
 
-1. HTML lokal → DOM → layout blok → jendela (selesai)
-2. Cascade CSS, box model, teks inline
-3. HTTP/HTTPS, gambar, cache
-4. Scroll, link, riwayat, form
-5. Flexbox, tabel, position, grid
-6. QuickJS, API DOM, event loop
-7. Tab, proses terpisah, sandbox
-8. Web Platform Tests dan benchmark RAM/CPU
-
-Status: tahap 1 selesai di v0.1.0. Berikutnya tahap 2.
+Daftar tahap dan statusnya ada di `README.md`. Perbarui di sana setiap kali satu
+tahap selesai, termasuk bagian "Yang sudah didukung", dan naikkan versi minor
+(tahap 2 = v0.2.0, tahap 3 = v0.3.0, dan seterusnya).
 
 Batasan yang sudah diketahui:
 
-- `style.rs` masih gaya bawaan per elemen yang ditulis langsung; CSS halaman,
-  tebal/miring di dalam paragraf, dan penanda daftar menunggu tahap 2.
+- CSS yang belum didukung tercantum di `README.md`. Aturan `@` dilewati utuh.
+- Flex, grid, dan tabel masih ditumpuk sebagai blok biasa (tahap 5).
+- `<sub>` dan `<sup>` tidak menambah tinggi baris seperti di Chromium.
 - Halaman belum bisa digulir (tahap 4).
-- Posisi glyph memakan sebagian besar memori di halaman besar: HTML 1,2 MB
-  memakai sekitar 42 MB. Kandidat pertama untuk dihemat.
+- Seluruh halaman di-layout sekaligus. HTML 1,2 MB memakai sekitar 21 MB dan
+  1,3 detik CPU, hampir semuanya untuk pembentukan teks. Layout bertahap per
+  layar adalah penghematan berikutnya yang paling besar.
 - `html5ever` melambat kuadratik pada elemen yang bersarang ribuan tingkat.

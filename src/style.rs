@@ -1,139 +1,696 @@
-//! Default styles per element.
+//! Works out the style of every element: which rules apply, in which order,
+//! and what is inherited.
 //!
-//! These stand in for the browser's built-in stylesheet until there is a CSS
-//! cascade. They are cheap to work out, so they are not stored on the nodes.
+//! Most elements on a page look like many others. Elements with the same parent
+//! style and the same rules share one [`Style`], so a page needs a 4-byte id per
+//! node and only a few dozen styles.
 
-use html5ever::local_name;
+use std::collections::HashMap;
 
-use crate::dom::Element;
+use cosmic_text::{Color, FontSystem};
+use html5ever::{LocalName, local_name, ns};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Display {
-    Block,
-    Inline,
-    None,
-}
+use crate::css::{
+    self, Declaration, Declarations, Display, FontFamily, FontSize, FontWeight, LineHeight,
+    ListStyle, Property, Side, TextAlign, TextDecoration, VerticalAlign, WhiteSpace, Wide,
+};
+use crate::dom::{Dom, Element, NodeData, NodeId};
+use crate::selector::{Key, Selector};
 
-/// Lengths are in CSS pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Keeps a page from asking for glyphs that take gigabytes to draw.
+const MAX_FONT_SIZE: f32 = 1000.0;
+/// Monospace fonts look large next to others, so browsers show them at 13 instead
+/// of 16 pixels. That stops as soon as a page sets a font size of its own.
+const MONOSPACE_SCALE: f32 = 13.0 / 16.0;
+/// Far beyond any real page, but small enough for exact pixel arithmetic.
+const MAX_LENGTH: f32 = 1_000_000.0;
+
+/// The values that layout and painting use. Lengths are in CSS pixels.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     pub display: Display,
+    pub color: Color,
+    pub background_color: Color,
+    pub font_family: FontFamily,
     pub font_size: f32,
-    pub bold: bool,
-    /// Top and bottom margin.
-    pub margin_block: f32,
-    pub margin_left: f32,
-    pub margin_right: f32,
+    /// Whether the font size is the default one or relative to it.
+    default_size: bool,
+    pub font_weight: u16,
+    pub italic: bool,
+    pub line_height: LineHeight<f32>,
+    pub text_align: TextAlign,
+    /// Includes the decoration of the elements around this one.
+    pub text_decoration: TextDecoration,
+    /// How far text is raised above the line it is in, for `<sup>` and `<sub>`.
+    pub raise: f32,
+    pub white_space: WhiteSpace,
+    pub list_style: ListStyle,
+    /// `None` is `auto`. In the order of [`Side::ALL`], like everything per side.
+    pub margin: [Option<Length>; 4],
+    pub padding: [Length; 4],
+    pub border: [Border; 4],
+    pub width: Option<Length>,
+    pub max_width: Option<Length>,
+    /// Whether `width` and `max_width` include padding and border.
+    pub border_box: bool,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Length {
+    Px(f32),
+    /// Of the width of the containing block. 1.0 is 100%.
+    Percent(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Border {
+    width: f32,
+    visible: bool,
+    /// `None` is the text color.
+    color: Option<Color>,
+}
+
+const TRANSPARENT: Color = Color::rgba(0, 0, 0, 0);
 
 impl Style {
     /// What the root of the document inherits from.
     pub const INITIAL: Self = Self {
-        display: Display::Block,
+        display: Display::Inline,
+        color: Color::rgb(0, 0, 0),
+        background_color: TRANSPARENT,
+        font_family: FontFamily::Serif,
         font_size: 16.0,
-        bold: false,
-        margin_block: 0.0,
-        margin_left: 0.0,
-        margin_right: 0.0,
+        default_size: true,
+        font_weight: 400,
+        italic: false,
+        line_height: LineHeight::Normal,
+        text_align: TextAlign::Start,
+        text_decoration: TextDecoration {
+            underline: false,
+            line_through: false,
+        },
+        raise: 0.0,
+        white_space: WhiteSpace::Normal,
+        list_style: ListStyle::Disc,
+        margin: [Some(Length::Px(0.0)); 4],
+        padding: [Length::Px(0.0); 4],
+        border: [Border {
+            width: 3.0,
+            visible: false,
+            color: None,
+        }; 4],
+        width: None,
+        max_width: None,
+        border_box: false,
     };
 
-    pub fn of(element: &Element, parent: &Self) -> Self {
-        let mut style = Self {
-            display: Display::Block,
-            margin_block: 0.0,
-            margin_left: 0.0,
-            margin_right: 0.0,
-            ..*parent
-        };
-        if element.has_attribute(&local_name!("hidden")) {
-            style.display = Display::None;
-            return style;
-        }
-
-        let em = parent.font_size;
-        match element.name.local {
-            local_name!("h1") => style.heading(2.0, 0.67),
-            local_name!("h2") => style.heading(1.5, 0.83),
-            local_name!("h3") => style.heading(1.17, 1.0),
-            local_name!("h4") => style.heading(1.0, 1.33),
-            local_name!("h5") => style.heading(0.83, 1.67),
-            local_name!("h6") => style.heading(0.67, 2.33),
-
-            local_name!("p") | local_name!("dl") | local_name!("pre") => style.margin_block = em,
-            local_name!("ul") | local_name!("ol") | local_name!("menu") => {
-                style.margin_block = em;
-                style.margin_left = 40.0;
-            }
-            local_name!("blockquote") | local_name!("figure") => {
-                style.margin_block = em;
-                style.margin_left = 40.0;
-                style.margin_right = 40.0;
-            }
-            local_name!("dd") => style.margin_left = 40.0,
-            local_name!("body") => {
-                style.margin_block = 8.0;
-                style.margin_left = 8.0;
-                style.margin_right = 8.0;
-            }
-            local_name!("th") => style.bold = true,
-
-            local_name!("html")
-            | local_name!("address")
-            | local_name!("article")
-            | local_name!("aside")
-            | local_name!("caption")
-            | local_name!("center")
-            | local_name!("details")
-            | local_name!("dialog")
-            | local_name!("div")
-            | local_name!("dt")
-            | local_name!("fieldset")
-            | local_name!("figcaption")
-            | local_name!("footer")
-            | local_name!("form")
-            | local_name!("header")
-            | local_name!("hgroup")
-            | local_name!("hr")
-            | local_name!("legend")
-            | local_name!("li")
-            | local_name!("main")
-            | local_name!("nav")
-            | local_name!("search")
-            | local_name!("section")
-            | local_name!("summary")
-            // Stacked until there is table layout.
-            | local_name!("table")
-            | local_name!("tbody")
-            | local_name!("td")
-            | local_name!("tfoot")
-            | local_name!("thead")
-            | local_name!("tr") => {}
-
-            local_name!("area")
-            | local_name!("base")
-            | local_name!("datalist")
-            | local_name!("head")
-            | local_name!("iframe")
-            | local_name!("link")
-            | local_name!("meta")
-            | local_name!("noembed")
-            | local_name!("noframes")
-            | local_name!("param")
-            | local_name!("rp")
-            | local_name!("script")
-            | local_name!("style")
-            | local_name!("template")
-            | local_name!("title") => style.display = Display::None,
-
-            _ => style.display = Display::Inline,
-        }
-        style
+    pub fn border_width(&self, side: Side) -> f32 {
+        let border = &self.border[side as usize];
+        if border.visible { border.width } else { 0.0 }
     }
 
-    /// `margin` is relative to the heading's own font size.
-    fn heading(&mut self, scale: f32, margin: f32) {
-        self.font_size *= scale;
-        self.margin_block = self.font_size * margin;
-        self.bold = true;
+    pub fn border_color(&self, side: Side) -> Color {
+        self.border[side as usize].color.unwrap_or(self.color)
+    }
+
+    /// The distance between lines of text in this style.
+    pub fn line_height(&self) -> f32 {
+        match self.line_height {
+            LineHeight::Normal => self.font_size * 1.2,
+            LineHeight::Factor(factor) => self.font_size * factor,
+            LineHeight::Length(length) => length,
+        }
+    }
+
+    /// A style with only the inherited properties of `parent`.
+    fn inheriting(parent: &Self) -> Self {
+        Self {
+            color: parent.color,
+            font_family: parent.font_family.clone(),
+            font_size: parent.font_size,
+            default_size: parent.default_size,
+            font_weight: parent.font_weight,
+            italic: parent.italic,
+            line_height: parent.line_height,
+            text_align: parent.text_align,
+            white_space: parent.white_space,
+            list_style: parent.list_style,
+            ..Self::INITIAL
+        }
+    }
+
+    fn copy(&mut self, property: Property, from: &Self) {
+        match property {
+            Property::Display => self.display = from.display,
+            Property::Color => self.color = from.color,
+            Property::BackgroundColor => self.background_color = from.background_color,
+            Property::FontFamily => self.font_family = from.font_family.clone(),
+            Property::FontSize => {
+                self.font_size = from.font_size;
+                self.default_size = from.default_size;
+            }
+            Property::FontStyle => self.italic = from.italic,
+            Property::FontWeight => self.font_weight = from.font_weight,
+            Property::LineHeight => self.line_height = from.line_height,
+            Property::TextAlign => self.text_align = from.text_align,
+            Property::TextDecoration => self.text_decoration = from.text_decoration,
+            Property::VerticalAlign => self.raise = from.raise,
+            Property::WhiteSpace => self.white_space = from.white_space,
+            Property::ListStyle => self.list_style = from.list_style,
+            Property::Margin(side) => self.margin[side as usize] = from.margin[side as usize],
+            Property::Padding(side) => self.padding[side as usize] = from.padding[side as usize],
+            Property::BorderWidth(side) => {
+                self.border[side as usize].width = from.border[side as usize].width;
+            }
+            Property::BorderStyle(side) => {
+                self.border[side as usize].visible = from.border[side as usize].visible;
+            }
+            Property::BorderColor(side) => {
+                self.border[side as usize].color = from.border[side as usize].color;
+            }
+            Property::Width => self.width = from.width,
+            Property::MaxWidth => self.max_width = from.max_width,
+            Property::BoxSizing => self.border_box = from.border_box,
+        }
+    }
+}
+
+/// The style of every element in a document.
+#[derive(Debug)]
+pub struct Styles {
+    /// For every node, its place in `styles`.
+    ids: Vec<u32>,
+    styles: Vec<Style>,
+}
+
+impl Styles {
+    /// Applies the built-in stylesheet, every `<style>` and all `style` attributes.
+    pub fn new(dom: &Dom, fonts: &FontSystem) -> Self {
+        let mut cascade = Cascade::new(dom, fonts);
+        let mut ids = vec![0; dom.len()];
+        let mut next = Some(Dom::DOCUMENT);
+        while let Some(node) = next {
+            let mut visible = true;
+            if let NodeData::Element(element) = &dom.node(node).data {
+                let parent = dom.node(node).parent.expect("elements have a parent");
+                let id = cascade.style(dom, node, element, ids[parent.index()]);
+                ids[node.index()] = id;
+                visible = cascade.styles[id as usize].display != Display::None;
+            }
+            next = dom.next(node, visible);
+        }
+        Self {
+            ids,
+            styles: cascade.styles,
+        }
+    }
+
+    /// The style of an element. Not meaningful inside `display: none`.
+    pub fn get(&self, node: NodeId) -> &Style {
+        &self.styles[self.ids[node.index()] as usize]
+    }
+
+    /// How many different styles the document uses.
+    pub fn distinct(&self) -> usize {
+        self.styles.len()
+    }
+}
+
+struct Cascade<'a> {
+    fonts: &'a FontSystem,
+    /// Font families looked up so far, `None` if not installed.
+    families: HashMap<FontFamily, Option<FontFamily>>,
+    rules: RuleSet,
+    styles: Vec<Style>,
+    /// Finds a style by its parent style followed by the blocks that apply to it.
+    shared: HashMap<Vec<u32>, u32>,
+    /// Font size of the root element, once known.
+    rem: Option<f32>,
+}
+
+impl<'a> Cascade<'a> {
+    fn new(dom: &Dom, fonts: &'a FontSystem) -> Self {
+        let mut rules = RuleSet::default();
+        rules.add(css::parse_stylesheet(include_str!("ua.css")), false);
+
+        let mut next = Some(Dom::DOCUMENT);
+        while let Some(node) = next {
+            if let NodeData::Element(element) = &dom.node(node).data
+                && element.name.ns == ns!(html)
+                && element.name.local == local_name!("style")
+                && applies_to_screen(element)
+                && let Some(child) = dom.node(node).first_child
+                // The parser never puts anything but one text node in <style>.
+                && let NodeData::Text(css) = &dom.node(child).data
+            {
+                rules.add(css::parse_stylesheet(css), true);
+            }
+            next = dom.next(node, true);
+        }
+
+        Self {
+            fonts,
+            families: HashMap::new(),
+            rules,
+            styles: vec![Style::INITIAL],
+            shared: HashMap::new(),
+            rem: None,
+        }
+    }
+
+    fn style(&mut self, dom: &Dom, node: NodeId, element: &Element, parent: u32) -> u32 {
+        let mut key = self.rules.matching(dom, node, element);
+        key.insert(0, parent);
+
+        let inline = element
+            .attribute(&local_name!("style"))
+            .map(css::parse_declarations);
+        if inline.is_none()
+            && let Some(&id) = self.shared.get(&key)
+        {
+            return id;
+        }
+
+        let blocks: Vec<&Declarations> = key[1..]
+            .iter()
+            .map(|&block| &self.rules.blocks[block as usize])
+            .chain(&inline)
+            .collect();
+        let style = compute(
+            &self.styles[parent as usize],
+            &blocks,
+            self.rem,
+            |families| {
+                families.iter().find_map(|family| {
+                    self.families
+                        .entry(family.clone())
+                        .or_insert_with(|| installed(self.fonts, family))
+                        .clone()
+                })
+            },
+        );
+        if self.rem.is_none() {
+            self.rem = Some(style.font_size);
+        }
+
+        let id = self.styles.len() as u32;
+        self.styles.push(style);
+        if inline.is_none() {
+            self.shared.insert(key, id);
+        }
+        id
+    }
+}
+
+/// Whether the `media` attribute, if any, allows use on a screen.
+fn applies_to_screen(element: &Element) -> bool {
+    let media = element.attribute(&local_name!("media")).unwrap_or_default();
+    ["", "all", "screen"].contains(&media.trim())
+}
+
+/// Looks up a font family, ignoring case in its name.
+fn installed(fonts: &FontSystem, family: &FontFamily) -> Option<FontFamily> {
+    let FontFamily::Named(wanted) = family else {
+        return Some(family.clone());
+    };
+    fonts
+        .db()
+        .faces()
+        .flat_map(|face| &face.families)
+        .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+        .map(|(name, _)| FontFamily::Named(name.as_str().into()))
+}
+
+/// Applies `blocks`, least important first, on top of what `parent` passes on.
+/// `rem` is unknown only for the root element itself.
+fn compute(
+    parent: &Style,
+    blocks: &[&Declarations],
+    rem: Option<f32>,
+    mut find_family: impl FnMut(&[FontFamily]) -> Option<FontFamily>,
+) -> Style {
+    let declarations = || {
+        let normal = blocks.iter().flat_map(|block| &block.normal);
+        normal.chain(blocks.iter().flat_map(|block| &block.important))
+    };
+    let initial = Style::INITIAL;
+    let source = |property: Property, wide| match wide {
+        Wide::Inherit => parent,
+        Wide::Unset if property.is_inherited() => parent,
+        Wide::Initial | Wide::Unset => &initial,
+    };
+    let mut style = Style::inheriting(parent);
+
+    // Everything else can be relative to the font size, so that comes first.
+    for declaration in declarations() {
+        match declaration {
+            &Declaration::FontSize(size) => {
+                (style.font_size, style.default_size) = match size {
+                    FontSize::Keyword(size) => (size, true),
+                    FontSize::Scale(scale) => (parent.font_size * scale, parent.default_size),
+                    FontSize::Length(css::Length::Percent(part)) => {
+                        (parent.font_size * part, parent.default_size)
+                    }
+                    FontSize::Length(css::Length::Em(value)) => {
+                        (parent.font_size * value, parent.default_size)
+                    }
+                    FontSize::Length(length) => {
+                        let rem = rem.unwrap_or(Style::INITIAL.font_size);
+                        (px(length, parent.font_size, rem), false)
+                    }
+                };
+            }
+            &Declaration::Wide(property @ (Property::FontSize | Property::FontFamily), wide) => {
+                style.copy(property, source(property, wide))
+            }
+            Declaration::FontFamily(families) => {
+                if let Some(family) = find_family(families) {
+                    style.font_family = family;
+                }
+            }
+            _ => {}
+        }
+    }
+    if style.default_size {
+        let is_monospace = |style: &Style| style.font_family == FontFamily::Monospace;
+        match (is_monospace(parent), is_monospace(&style)) {
+            (false, true) => style.font_size *= MONOSPACE_SCALE,
+            (true, false) => style.font_size /= MONOSPACE_SCALE,
+            _ => {}
+        }
+    }
+    style.font_size = style.font_size.clamp(0.0, MAX_FONT_SIZE);
+
+    let em = style.font_size;
+    let rem = rem.unwrap_or(em);
+    let length = |length: css::Length| match length {
+        css::Length::Percent(part) => Length::Percent(part.clamp(-MAX_LENGTH, MAX_LENGTH)),
+        length => Length::Px(px(length, em, rem)),
+    };
+    for declaration in declarations() {
+        match declaration {
+            Declaration::FontSize(_)
+            | Declaration::FontFamily(_)
+            | Declaration::Wide(Property::FontSize | Property::FontFamily, _) => {}
+            &Declaration::Wide(property, wide) => style.copy(property, source(property, wide)),
+            &Declaration::Display(display) => style.display = display,
+            &Declaration::Color(color) => style.color = color,
+            // `color` may still change, so `currentColor` has to wait.
+            Declaration::BackgroundColor(_) => {}
+            &Declaration::Italic(italic) => style.italic = italic,
+            &Declaration::FontWeight(weight) => {
+                style.font_weight = match weight {
+                    FontWeight::Absolute(weight) => weight,
+                    FontWeight::Bolder => match parent.font_weight {
+                        ..350 => 400,
+                        350..550 => 700,
+                        weight => weight.max(900),
+                    },
+                    FontWeight::Lighter => match parent.font_weight {
+                        ..550 => parent.font_weight.min(100),
+                        550..750 => 400,
+                        _ => 700,
+                    },
+                };
+            }
+            &Declaration::LineHeight(height) => {
+                style.line_height = match height {
+                    LineHeight::Normal => LineHeight::Normal,
+                    LineHeight::Factor(factor) => LineHeight::Factor(factor.min(MAX_LENGTH)),
+                    LineHeight::Length(css::Length::Percent(part)) => {
+                        LineHeight::Length((em * part).min(MAX_LENGTH))
+                    }
+                    LineHeight::Length(length) => LineHeight::Length(px(length, em, rem)),
+                };
+            }
+            &Declaration::TextAlign(align) => style.text_align = align,
+            &Declaration::TextDecoration(decoration) => style.text_decoration = decoration,
+            Declaration::VerticalAlign(align) => {
+                style.raise = match align {
+                    VerticalAlign::Baseline => 0.0,
+                    VerticalAlign::Super => parent.font_size / 3.0,
+                    VerticalAlign::Sub => parent.font_size / -5.0,
+                };
+            }
+            &Declaration::WhiteSpace(white_space) => style.white_space = white_space,
+            &Declaration::ListStyle(list_style) => style.list_style = list_style,
+            &Declaration::Margin(side, margin) => {
+                style.margin[side as usize] = margin.map(length);
+            }
+            &Declaration::Padding(side, padding) => style.padding[side as usize] = length(padding),
+            &Declaration::BorderWidth(side, width) => {
+                style.border[side as usize].width = px(width, em, rem);
+            }
+            &Declaration::BorderStyle(side, visible) => {
+                style.border[side as usize].visible = visible;
+            }
+            &Declaration::BorderColor(side, color) => style.border[side as usize].color = color,
+            &Declaration::Width(width) => style.width = width.map(length),
+            &Declaration::MaxWidth(width) => style.max_width = width.map(length),
+            &Declaration::BorderBox(border_box) => style.border_box = border_box,
+        }
+    }
+    for declaration in declarations() {
+        match declaration {
+            Declaration::BackgroundColor(color) => {
+                style.background_color = color.unwrap_or(style.color);
+            }
+            &Declaration::Wide(property @ Property::BackgroundColor, wide) => {
+                style.copy(property, source(property, wide));
+            }
+            _ => {}
+        }
+    }
+
+    // These are not inherited, but still affect the text of everything inside.
+    style.text_decoration.underline |= parent.text_decoration.underline;
+    style.text_decoration.line_through |= parent.text_decoration.line_through;
+    style.raise += parent.raise;
+    style
+}
+
+/// Converts anything but a percentage, which callers handle first.
+fn px(length: css::Length, em: f32, rem: f32) -> f32 {
+    let px = match length {
+        css::Length::Px(value) => value,
+        css::Length::Em(value) => value * em,
+        css::Length::Rem(value) => value * rem,
+        css::Length::Percent(_) => 0.0,
+    };
+    px.clamp(-MAX_LENGTH, MAX_LENGTH)
+}
+
+/// All rules of a page, grouped by what they need to match. Looking only at the
+/// groups an element is in saves trying every rule on every element.
+#[derive(Default)]
+struct RuleSet {
+    blocks: Vec<Declarations>,
+    entries: Vec<Entry>,
+    by_id: HashMap<Box<str>, Vec<u32>>,
+    by_class: HashMap<Box<str>, Vec<u32>>,
+    by_tag: HashMap<LocalName, Vec<u32>>,
+    other: Vec<u32>,
+}
+
+/// One selector of a rule.
+struct Entry {
+    selector: Selector,
+    /// Rules of the page beat those of the built-in stylesheet.
+    from_page: bool,
+    block: u32,
+}
+
+impl RuleSet {
+    fn add(&mut self, rules: Vec<css::Rule>, from_page: bool) {
+        for rule in rules {
+            let block = self.blocks.len() as u32;
+            self.blocks.push(rule.declarations);
+            for selector in rule.selectors {
+                let entry = self.entries.len() as u32;
+                match selector.key() {
+                    Key::Id(id) => self.by_id.entry(id.into()).or_default(),
+                    Key::Class(class) => self.by_class.entry(class.into()).or_default(),
+                    Key::Tag(tag) => self.by_tag.entry(tag.clone()).or_default(),
+                    Key::Any => &mut self.other,
+                }
+                .push(entry);
+                self.entries.push(Entry {
+                    selector,
+                    from_page,
+                    block,
+                });
+            }
+        }
+    }
+
+    /// The blocks that apply to an element, least important first.
+    fn matching(&self, dom: &Dom, node: NodeId, element: &Element) -> Vec<u32> {
+        let id = element
+            .attribute(&local_name!("id"))
+            .and_then(|id| self.by_id.get(id));
+        let classes = element
+            .classes()
+            .filter_map(|class| self.by_class.get(class));
+        let tag = self.by_tag.get(&element.name.local);
+
+        let mut matching: Vec<_> = id
+            .into_iter()
+            .chain(classes)
+            .chain(tag)
+            .chain([&self.other])
+            .flatten()
+            .map(|&index| (index, &self.entries[index as usize]))
+            .filter(|(_, entry)| entry.selector.matches(dom, node))
+            .map(|(index, entry)| {
+                let order = (entry.from_page, entry.selector.specificity, index);
+                (order, entry.block)
+            })
+            .collect();
+        matching.sort_unstable();
+        matching.into_iter().map(|(_, block)| block).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::html;
+    use cosmic_text::fontdb;
+
+    fn styles(page: &str) -> (Dom, Styles) {
+        let fonts = FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new());
+        let dom = html::parse(page.as_bytes()).unwrap();
+        let styles = Styles::new(&dom, &fonts);
+        (dom, styles)
+    }
+
+    /// The style of the element with id `x`.
+    fn style(page: &str) -> Style {
+        let (dom, styles) = styles(page);
+        let mut next = Some(Dom::DOCUMENT);
+        while let Some(node) = next {
+            if let NodeData::Element(element) = &dom.node(node).data
+                && element.attribute(&local_name!("id")) == Some("x")
+            {
+                return styles.get(node).clone();
+            }
+            next = dom.next(node, true);
+        }
+        panic!("no #x in {page}");
+    }
+
+    fn color(page: &str) -> [u8; 4] {
+        style(page).color.as_rgba()
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
+    #[test]
+    fn more_specific_rules_win_then_later_ones() {
+        assert_eq!(
+            color("<style>.a{color:red} p{color:blue}</style><p class=a id=x>"),
+            RED
+        );
+        assert_eq!(
+            color("<style>p{color:blue} p{color:red}</style><p id=x>"),
+            RED
+        );
+        assert_eq!(
+            color("<style>#x{color:blue}</style><p id=x style='color:red'>"),
+            RED
+        );
+    }
+
+    #[test]
+    fn important_beats_everything_else() {
+        let page = "<style>p{color:red!important} #x{color:blue}</style>\
+            <p id=x style='color:green'>";
+        assert_eq!(color(page), RED);
+    }
+
+    #[test]
+    fn page_rules_beat_the_built_in_stylesheet() {
+        // `a:link` is more specific than `a`, but built in.
+        assert_eq!(color("<style>a{color:red}</style><a href=x id=x>"), RED);
+    }
+
+    #[test]
+    fn inheritance() {
+        let page = "<div style='color:red; margin:5px; border:1px solid'><p><b id=x>";
+        let style = style(page);
+        assert_eq!(style.color.as_rgba(), RED);
+        assert_eq!(style.margin[0], Some(Length::Px(0.0)));
+        assert_eq!(style.border_width(Side::Top), 0.0);
+        assert_eq!(style.font_weight, 700);
+    }
+
+    #[test]
+    fn wide_keywords() {
+        let page = |css| format!("<div style='color:red; margin:5px'><p id=x style='{css}'>");
+        assert_eq!(
+            style(&page("margin: inherit")).margin[1],
+            Some(Length::Px(5.0))
+        );
+        assert_eq!(color(&page("color: initial")), [0, 0, 0, 255]);
+        assert_eq!(color(&page("color: unset")), RED);
+        assert_eq!(style(&page("display: unset")).display, Display::Inline);
+    }
+
+    #[test]
+    fn relative_units() {
+        let page = "<style>html{font-size:10px} div{font-size:2em}</style>\
+            <div><p id=x style='font-size:150%; padding:2em 1rem 10% 3px; line-height:1.5'>";
+        let style = style(page);
+        assert_eq!(style.font_size, 30.0);
+        assert_eq!(
+            style.padding,
+            [
+                Length::Px(60.0),
+                Length::Px(10.0),
+                Length::Percent(0.1),
+                Length::Px(3.0)
+            ]
+        );
+        assert_eq!(style.line_height(), 45.0);
+    }
+
+    #[test]
+    fn current_color_uses_the_final_color() {
+        let page = "<p id=x style='background:currentColor; border:1px solid; color:red'>";
+        let style = style(page);
+        assert_eq!(style.background_color.as_rgba(), RED);
+        assert_eq!(style.border_color(Side::Left).as_rgba(), RED);
+    }
+
+    #[test]
+    fn monospace_is_smaller_unless_the_page_sets_a_size() {
+        let size = |page| style(page).font_size;
+        assert_eq!(size("<code id=x>"), 13.0);
+        assert_eq!(size("<pre><code id=x>"), 13.0);
+        assert_eq!(size("<h1><code id=x>"), 26.0);
+        assert_eq!(size("<pre><p id=x style='font-family:serif'>"), 16.0);
+        assert_eq!(size("<body style='font-size:16px'><code id=x>"), 16.0);
+        assert_eq!(size("<code id=x style='font-size:14px'>"), 14.0);
+    }
+
+    #[test]
+    fn missing_fonts_fall_through_to_the_next() {
+        let style = style("<p id=x style='font-family: Nope, \"No way\", monospace, serif'>");
+        assert_eq!(style.font_family, FontFamily::Monospace);
+    }
+
+    #[test]
+    fn similar_elements_share_a_style() {
+        let page = format!("<ul>{}</ul>", "<li class=a>text <b>bold</b>".repeat(1000));
+        let (_, styles) = styles(&page);
+        // Initial, html, head, body, ul, li and b.
+        assert_eq!(styles.distinct(), 7);
+    }
+
+    #[test]
+    fn styles_inside_media_queries_and_for_print_are_ignored() {
+        let page = "<style>p{color:red} @media print{p{color:blue}}</style>\
+            <style media=print>p{color:blue}</style><p id=x>";
+        assert_eq!(color(page), RED);
     }
 }

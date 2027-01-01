@@ -1,0 +1,56 @@
+/* The browser's own stylesheet: what HTML looks like without any other CSS. */
+
+[hidden], area, base, datalist, head, iframe, link, meta, noembed, noframes,
+param, rp, script, style, svg, template, title,
+dialog:not([open]), details:not([open]) > :not(summary) {
+  display: none;
+}
+
+html, address, article, aside, blockquote, body, caption, center, dd, details,
+dialog, div, dl, dt, fieldset, figcaption, figure, footer, form, h1, h2, h3, h4,
+h5, h6, header, hgroup, hr, legend, main, menu, nav, ol, p, pre, search,
+section, summary, table, tbody, td, tfoot, th, thead, tr, ul {
+  display: block;
+}
+
+body { margin: 8px; }
+p, dl, pre { margin: 1em 0; }
+blockquote, figure { margin: 1em 40px; }
+dd { margin-left: 40px; }
+hr { margin: 0.5em auto; border: 1px solid gray; }
+fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px solid silver; }
+
+h1 { font-size: 2em; margin: 0.67em 0; }
+h2 { font-size: 1.5em; margin: 0.83em 0; }
+h3 { font-size: 1.17em; margin: 1em 0; }
+h4 { margin: 1.33em 0; }
+h5 { font-size: 0.83em; margin: 1.67em 0; }
+h6 { font-size: 0.67em; margin: 2.33em 0; }
+h1, h2, h3, h4, h5, h6, th { font-weight: bold; }
+
+li { display: list-item; }
+ul, ol, menu { margin: 1em 0; padding-left: 40px; }
+ul, menu { list-style-type: disc; }
+ol { list-style-type: decimal; }
+ol[type=a] { list-style-type: lower-alpha; }
+ol[type=i] { list-style-type: lower-roman; }
+:is(ul, ol, menu, dl) :is(ul, ol, menu, dl) { margin-top: 0; margin-bottom: 0; }
+:is(ul, ol, menu) ul { list-style-type: circle; }
+:is(ul, ol, menu) :is(ul, ol, menu) ul { list-style-type: square; }
+
+a:link { color: #0000ee; text-decoration: underline; }
+b, strong { font-weight: bolder; }
+i, em, cite, dfn, var, address { font-style: italic; }
+u, ins { text-decoration: underline; }
+s, strike, del { text-decoration: line-through; }
+mark { background: yellow; color: black; }
+small { font-size: smaller; }
+big { font-size: larger; }
+sub { font-size: smaller; vertical-align: sub; }
+sup { font-size: smaller; vertical-align: super; }
+center, th, caption { text-align: center; }
+nobr { white-space: nowrap; }
+pre { white-space: pre; }
+textarea { white-space: pre-wrap; }
+
+code, kbd, pre, samp, tt { font-family: monospace; }

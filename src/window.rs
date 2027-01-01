@@ -15,6 +15,7 @@ use winit::window::{Window, WindowId};
 
 use crate::dom::Dom;
 use crate::layout::{Layout, layout};
+use crate::style::Styles;
 use crate::{fonts, paint};
 
 type Surface = softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>;
@@ -23,9 +24,11 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 /// Opens a window for `dom` and returns once it is closed.
 pub fn open(dom: Dom) -> Result<()> {
     let event_loop = EventLoop::new()?;
+    let fonts = fonts::system();
     let mut app = App {
+        styles: Styles::new(&dom, &fonts),
         dom,
-        fonts: fonts::system(),
+        fonts,
         view: None,
         error: None,
     };
@@ -35,6 +38,7 @@ pub fn open(dom: Dom) -> Result<()> {
 
 struct App {
     dom: Dom,
+    styles: Styles,
     fonts: FontSystem,
     view: Option<View>,
     /// Why the event loop was stopped, if something went wrong.
@@ -44,9 +48,8 @@ struct App {
 struct View {
     window: Rc<Window>,
     surface: Surface,
-    layout: Layout,
-    /// The width and scale that `layout` was made for.
-    layout_size: (u32, f64),
+    /// With the width and scale it was made for.
+    layout: Option<(u32, f64, Layout)>,
     glyph_images: SwashCache,
 }
 
@@ -60,13 +63,12 @@ impl View {
         Ok(Self {
             window,
             surface,
-            layout: Layout::default(),
-            layout_size: (0, 0.0),
+            layout: None,
             glyph_images: SwashCache::new(),
         })
     }
 
-    fn draw(&mut self, dom: &Dom, fonts: &mut FontSystem) -> Result<()> {
+    fn draw(&mut self, dom: &Dom, styles: &Styles, fonts: &mut FontSystem) -> Result<()> {
         let size = self.window.inner_size();
         let (Some(width), Some(height)) =
             (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
@@ -75,19 +77,22 @@ impl View {
         };
 
         let scale = self.window.scale_factor();
-        if self.layout_size != (size.width, scale) {
-            if self.layout_size.1 != scale {
-                // Every glyph has a new size, so the old images are useless.
-                self.glyph_images = SwashCache::new();
+        let layout = match self.layout.take() {
+            Some(current) if (current.0, current.1) == (size.width, scale) => current.2,
+            old => {
+                if old.is_some_and(|(_, old_scale, _)| old_scale != scale) {
+                    // Every glyph has a new size, so the old images are useless.
+                    self.glyph_images = SwashCache::new();
+                }
+                layout(dom, styles, fonts, size.width, scale as f32)
             }
-            self.layout = layout(dom, fonts, size.width, scale as f32);
-            self.layout_size = (size.width, scale);
-        }
+        };
+        let (_, _, layout) = self.layout.insert((size.width, scale, layout));
 
         self.surface.resize(width, height)?;
         let mut pixels = self.surface.buffer_mut()?;
         paint::paint(
-            &self.layout,
+            layout,
             fonts,
             &mut self.glyph_images,
             &mut pixels,
@@ -122,7 +127,7 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(_) => view.window.request_redraw(),
             WindowEvent::RedrawRequested => {
-                if let Err(error) = view.draw(&self.dom, &mut self.fonts) {
+                if let Err(error) = view.draw(&self.dom, &self.styles, &mut self.fonts) {
                     self.fail(event_loop, error);
                 }
             }

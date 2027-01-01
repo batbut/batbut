@@ -2,18 +2,23 @@
 
 use cosmic_text::FontSystem;
 
-/// The default font of other browsers on each platform.
-const SERIF: &str = if cfg!(windows) {
-    "Times New Roman"
+/// The default fonts of other browsers on each platform: serif, sans-serif and
+/// monospace.
+const FAMILIES: [&str; 3] = if cfg!(windows) {
+    ["Times New Roman", "Arial", "Consolas"]
 } else if cfg!(target_os = "macos") {
-    "Times"
+    ["Times", "Helvetica", "Menlo"]
 } else {
-    "DejaVu Serif"
+    ["DejaVu Serif", "DejaVu Sans", "DejaVu Sans Mono"]
 };
 
 /// Indexes the installed fonts. This is slow, so do it once.
 pub fn system() -> FontSystem {
     let mut fonts = FontSystem::new();
-    fonts.db_mut().set_serif_family(SERIF);
+    let [serif, sans_serif, monospace] = FAMILIES;
+    let db = fonts.db_mut();
+    db.set_serif_family(serif);
+    db.set_sans_serif_family(sans_serif);
+    db.set_monospace_family(monospace);
     fonts
 }

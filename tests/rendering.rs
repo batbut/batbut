@@ -2,33 +2,72 @@
 //! of 1em. At the default font size that makes a character 16 pixels wide.
 
 use batbut::dom::{Dom, Element, NodeData};
-use batbut::layout::{Layout, layout};
+use batbut::layout::{Layout, Rect, layout};
+use batbut::style::Styles;
 use batbut::{html, paint};
-use cosmic_text::{FontSystem, SwashCache, fontdb};
+use cosmic_text::{Color, FontSystem, SwashCache, fontdb};
 use html5ever::{QualName, local_name, ns};
 
 const EM: i32 = 16;
+const RED: Color = Color::rgb(255, 0, 0);
+const BLUE: Color = Color::rgb(0, 0, 255);
 
 fn ahem() -> FontSystem {
     let mut db = fontdb::Database::new();
     db.load_font_data(include_bytes!("fonts/Ahem.ttf").to_vec());
     db.set_serif_family("Ahem");
+    db.set_sans_serif_family("Ahem");
+    db.set_monospace_family("Ahem");
     FontSystem::new_with_locale_and_db("en-US".into(), db)
 }
 
 fn lay_out(page: &str, width: u32, scale: f32) -> Layout {
+    let mut fonts = ahem();
     let dom = html::parse(page.as_bytes()).unwrap();
-    layout(&dom, &mut ahem(), width, scale)
+    let styles = Styles::new(&dom, &fonts);
+    layout(&dom, &styles, &mut fonts, width, scale)
 }
 
-/// The left edge and number of glyphs of every line, spaces included.
+/// The left edge and number of glyphs of every line, spaces included. Markers
+/// of list items are lines of their own.
 fn lines(page: &str, width: u32) -> Vec<(i32, usize)> {
     let layout = lay_out(page, width, 1.0);
     let line = |line| {
-        let glyphs = layout.glyphs(line);
-        (glyphs.first().map_or(0, |glyph| glyph.x), glyphs.len())
+        let glyphs: Vec<_> = layout
+            .runs(line)
+            .iter()
+            .flat_map(|run| layout.glyphs(run))
+            .collect();
+        (
+            glyphs.first().map_or(0, |glyph| glyph.x as i32),
+            glyphs.len(),
+        )
     };
     layout.lines.iter().map(line).collect()
+}
+
+/// Every rect as left, top, right, bottom and color.
+fn rects(page: &str, width: u32) -> Vec<([i32; 4], Color)> {
+    let layout = lay_out(page, width, 1.0);
+    let rect = |rect: &Rect| ([rect.left, rect.top, rect.right, rect.bottom], rect.color);
+    layout.rects.iter().map(rect).collect()
+}
+
+/// Paints a page and returns the color of every pixel.
+fn pixels(page: &str, width: u32, height: u32) -> Vec<u32> {
+    let mut fonts = ahem();
+    let dom = html::parse(page.as_bytes()).unwrap();
+    let styles = Styles::new(&dom, &fonts);
+    let layout = layout(&dom, &styles, &mut fonts, width, 1.0);
+    let mut pixels = vec![0x0012_3456; (width * height) as usize];
+    paint::paint(
+        &layout,
+        &mut fonts,
+        &mut SwashCache::new(),
+        &mut pixels,
+        width,
+    );
+    pixels
 }
 
 fn tops(page: &str) -> Vec<f32> {
@@ -89,7 +128,9 @@ fn adjacent_margins_collapse_to_the_largest() {
 #[test]
 fn nested_blocks_are_indented() {
     let page = "<ul><li>a<ul><li>b</li></ul></li></ul><blockquote>c</blockquote>";
-    assert_eq!(lines(page, 800), [(48, 1), (88, 1), (48, 1)]);
+    // Each marker ends half an em before its item.
+    let expected = [(24, 1), (48, 1), (64, 1), (88, 1), (48, 1)];
+    assert_eq!(lines(page, 800), expected);
 }
 
 #[test]
@@ -108,11 +149,15 @@ fn invisible_content_takes_no_space() {
 }
 
 #[test]
-fn scale_applies_to_text_and_margins() {
-    let layout = lay_out("<p>ab", 800, 2.0);
-    let glyphs = layout.glyphs(&layout.lines[0]);
+fn scale_applies_to_text_and_boxes() {
+    let layout = lay_out("<p style='border-left: 1px solid'>ab", 800, 2.0);
+    let [run] = layout.runs(&layout.lines[0]) else {
+        panic!("expected one run");
+    };
+    let x: Vec<_> = layout.glyphs(run).iter().map(|g| g.x as i32).collect();
     assert_eq!(layout.lines[0].top, 32.0);
-    assert_eq!([glyphs[0].x, glyphs[1].x], [16, 16 + 2 * EM]);
+    assert_eq!(x, [18, 18 + 2 * EM]);
+    assert_eq!(layout.rects[0].right - layout.rects[0].left, 2);
 }
 
 #[test]
@@ -130,25 +175,173 @@ fn deep_nesting_does_not_overflow_the_stack() {
     }
     dom.append_text(parent, "deep".into());
 
-    let layout = layout(&dom, &mut ahem(), 800, 1.0);
+    let mut fonts = ahem();
+    let styles = Styles::new(&dom, &fonts);
+    let layout = layout(&dom, &styles, &mut fonts, 800, 1.0);
     assert_eq!(layout.lines.len(), 1);
 }
 
 #[test]
-fn paints_glyphs_black_on_white() {
-    let (width, height) = (40_u32, 40_u32);
-    let mut fonts = ahem();
-    let dom = html::parse("X".as_bytes()).unwrap();
-    let layout = layout(&dom, &mut fonts, width, 1.0);
-    let mut pixels = vec![0x0012_3456; (width * height) as usize];
-    paint::paint(
-        &layout,
-        &mut fonts,
-        &mut SwashCache::new(),
-        &mut pixels,
-        width,
+fn padding_and_border_surround_the_content() {
+    let page = "<body style='margin:0'><div style='margin:10px; padding:5px 6px; \
+        border:2px solid red; background:blue'>a</div>";
+    assert_eq!(lines(page, 100), [(10 + 2 + 6, 1)]);
+    // Text is 19.2 pixels high.
+    let (top, bottom) = (10, 10 + 2 + 5 + 19 + 5 + 2);
+    assert_eq!(
+        rects(page, 100),
+        [
+            ([10, top, 90, bottom], BLUE),
+            ([10, top, 90, top + 2], RED),
+            ([88, top, 90, bottom], RED),
+            ([10, bottom - 2, 90, bottom], RED),
+            ([10, top, 12, bottom], RED),
+        ]
     );
+}
 
+#[test]
+fn width_and_auto_margins_center_a_block() {
+    let left_and_right = |css: &str| {
+        let page = format!("<body style='margin:0'><div style='background:red; {css}'>a");
+        let [left, _, right, _] = rects(&page, 200)[0].0;
+        (left, right)
+    };
+    assert_eq!(left_and_right("width:100px"), (0, 100));
+    assert_eq!(left_and_right("width:50%; margin:0 auto"), (50, 150));
+    assert_eq!(left_and_right("max-width:60px; margin:auto"), (70, 130));
+    assert_eq!(left_and_right("max-width:600px; margin:auto"), (0, 200));
+    assert_eq!(left_and_right("width:20px; margin-left:auto"), (180, 200));
+    assert_eq!(left_and_right("width:100px; padding:0 10px"), (0, 120));
+    let border_box = "width:100px; padding:0 10px; box-sizing:border-box";
+    assert_eq!(left_and_right(border_box), (0, 100));
+}
+
+#[test]
+fn margins_collapse_through_parents_without_edges() {
+    let top_of_background = |css: &str| {
+        let page =
+            format!("<body style='margin:0'><div style='background:red; {css}'><p>a</p></div>");
+        let [_, top, _, bottom] = rects(&page, 200)[0].0;
+        (top, bottom)
+    };
+    // The paragraph's margins stick out of the div, unless padding keeps them in.
+    assert_eq!(top_of_background(""), (16, 35));
+    assert_eq!(top_of_background("padding:1px"), (0, 1 + 16 + 19 + 16 + 1));
+    assert_eq!(top_of_background("margin-top:20px"), (20, 39));
+}
+
+#[test]
+fn negative_margins_pull_content_up() {
+    let page = "<body style='margin:0'><p style='margin:10px 0'>a<p style='margin:-4px 0'>b";
+    assert_close(&tops(page), &[10.0, 10.0 + 19.2 + 10.0 - 4.0]);
+}
+
+#[test]
+fn empty_blocks_only_take_space_for_their_edges() {
+    let page = "<body style='margin:0'>a<div style='margin:5px'></div>b<hr>c";
+    // The rule has a margin of half an em and a border of one pixel all around.
+    let b = 19.2 + 5.0;
+    assert_close(&tops(page), &[0.0, b, b + 19.2 + 8.0 + 2.0 + 8.0]);
+}
+
+#[test]
+fn text_align() {
+    let left = |align: &str| {
+        let page = format!("<body style='margin:0; text-align:{align}'>aa");
+        lines(&page, 100)[0].0
+    };
+    assert_eq!(left("left"), 0);
+    assert_eq!(left("center"), (100 - 2 * EM) / 2);
+    assert_eq!(left("right"), 100 - 2 * EM);
+}
+
+#[test]
+fn preformatted_text_keeps_spaces_and_line_breaks() {
+    let page = "<pre style='font-size:16px'>\na  b\n\n  c d e f</pre>";
+    assert_eq!(lines(page, 60), [(8, 4), (0, 0), (8, 9)]);
+    // Collapsed lines still wrap with `pre-line`.
+    let page = "<p style='white-space:pre-line'>a   b\nc";
+    assert_eq!(lines(page, 800), [(8, 3), (8, 1)]);
+}
+
+#[test]
+fn inline_elements_have_their_own_style() {
+    let layout = lay_out("a<span style='color:red'>b<i>c</i></span>d", 800, 1.0);
+    let runs = layout.runs(&layout.lines[0]);
+    let summary: Vec<_> = runs
+        .iter()
+        .map(|run| (run.color, layout.glyphs(run).len()))
+        .collect();
+    let black = Color::rgb(0, 0, 0);
+    assert_eq!(summary[0], (black, 1));
+    assert_eq!(summary.last(), Some(&(black, 1)));
+    let red: usize = summary.iter().filter(|r| r.0 == RED).map(|r| r.1).sum();
+    assert_eq!(red, 2);
+}
+
+#[test]
+fn larger_inline_text_makes_its_line_higher() {
+    let page = "a<br>b<span style='font-size:32px'>c</span><br>d";
+    assert_close(&tops(page), &[8.0, 8.0 + 19.2, 8.0 + 19.2 + 38.4]);
+}
+
+#[test]
+fn inline_backgrounds_and_underlines_follow_the_text() {
+    let page = "<body style='margin:0'>a <span style='background:red'>b<b>c</b></span> \
+        <u style='color:blue'>d</u>";
+    let horizontal: Vec<_> = rects(page, 800)
+        .into_iter()
+        .map(|([left, _, right, _], color)| (left / EM, right / EM, color))
+        .collect();
+    let (b, c) = ((2, 3, RED), (3, 4, RED));
+    assert_eq!(horizontal, [b, c, (5, 6, BLUE)]);
+}
+
+#[test]
+fn underlines_stop_before_the_space_a_line_wraps_at() {
+    let page = "<body style='margin:0'><u>aaa bbb</u>";
+    let right: Vec<_> = rects(page, 80).iter().map(|(rect, _)| rect[2]).collect();
+    assert_eq!(right, [3 * EM, 3 * EM]);
+}
+
+#[test]
+fn list_items_are_numbered() {
+    // Only the number of digits is visible in this font, plus the period.
+    let page = "<ol start=9><li>a<li>b<li value=100>c<li><p>d</ol>";
+    let markers: Vec<_> = lines(page, 800).into_iter().step_by(2).collect();
+    let ends: Vec<_> = markers
+        .iter()
+        .map(|&(left, glyphs)| left + glyphs as i32 * EM)
+        .collect();
+    assert_eq!(
+        markers.iter().map(|m| m.1).collect::<Vec<_>>(),
+        [2, 3, 4, 4]
+    );
+    assert_eq!(ends, [40; 4]);
+}
+
+#[test]
+fn empty_list_items_keep_their_marker() {
+    assert_eq!(lines("<ul><li></li><li>b</ul>", 800).len(), 4);
+    assert_close(&tops("<ul><li></li><li>b</ul>"), &[16.0, 16.0, 35.2, 35.2]);
+    assert_eq!(
+        lines("<ul style='list-style:none'><li>b</ul>", 800),
+        [(48, 1)]
+    );
+}
+
+#[test]
+fn zero_sizes_are_harmless() {
+    let page = "<p style='font-size:0'>gone<p style='line-height:0'>a<sup>b</sup>\
+        <p style='width:0; padding:0 50%'>c d";
+    assert_eq!(lines(page, 0).len(), 3);
+}
+
+#[test]
+fn paints_glyphs_black_on_white() {
+    let width = 40;
+    let pixels = pixels("X", width, 40);
     let black: Vec<_> = (0..pixels.len() as u32)
         .filter(|&i| pixels[i as usize] == 0)
         .map(|i| (i % width, i / width))
@@ -162,11 +355,19 @@ fn paints_glyphs_black_on_white() {
 }
 
 #[test]
+fn page_background_covers_the_window() {
+    let page = "<body style='background:#010203; margin:0'><p style='background:#040506'>\
+        <span style='color:#070809'>X";
+    let pixels = pixels(page, 32, 64);
+    assert_eq!(pixels[0], 0x0001_0203);
+    assert_eq!(pixels[32 * 64 - 1], 0x0001_0203);
+    // The paragraph starts below its margin, with the glyph on its left half.
+    assert_eq!(pixels[32 * 26 + 2], 0x0007_0809);
+    assert_eq!(pixels[32 * 26 + 30], 0x0004_0506);
+}
+
+#[test]
 fn painting_clips_to_the_buffer() {
-    let mut fonts = ahem();
-    let dom = html::parse("<p>XXXXXXXXXX<p>X<p>X<p>X".as_bytes()).unwrap();
-    let layout = layout(&dom, &mut fonts, 20, 1.0);
-    let mut pixels = vec![0; 20 * 20];
-    paint::paint(&layout, &mut fonts, &mut SwashCache::new(), &mut pixels, 20);
+    let pixels = pixels("<p>XXXXXXXXXX<p>X<p>X<p>X", 20, 20);
     assert!(pixels.contains(&0));
 }
