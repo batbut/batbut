@@ -1,6 +1,6 @@
 [package]
 name = "batbut"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Lightweight browser engine"
 license-file = "LICENSE"
@@ -15,7 +15,24 @@ strip = true
 [dependencies]
 cosmic-text = "0.19.0"
 cssparser = "0.38.0"
+encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc"] }
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
 html5ever = "0.40.1"
+httpdate = "1.0.3"
+image-webp = "0.2.5"
+png = "0.18.1"
+# `ring` has no protection against quantum computers yet, but is half the size of
+# the alternative.
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 softbuffer = "0.4.8"
 unicode-script = "0.5.8"
+ureq = { version = "3.6.1", default-features = false, features = ["gzip", "platform-verifier", "rustls-no-provider"] }
+# Cargo.lock keeps `idna_adapter` at 1.0.0, which leaves out a large Unicode
+# table. Domain names with other characters than ASCII have to be in Punycode.
+url = "2.5.9"
 winit = "0.30.13"
+# Pinned because `scaled` is new; see src/decode.rs.
+zune-jpeg = { version = "=0.5.19", default-features = false, features = ["std", "scaled"] }
+
+[dev-dependencies]
+flate2 = "1.2.0"

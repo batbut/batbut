@@ -1,10 +1,14 @@
 //! Lays out and paints pages with the Ahem font, where every glyph is a square
 //! of 1em. At the default font size that makes a character 16 pixels wide.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use batbut::css::FontFamily;
-use batbut::dom::{Dom, Element, NodeData};
+use batbut::dom::{Dom, Element, NodeData, NodeId};
 use batbut::fonts::Fonts;
-use batbut::layout::{Layout, Rect, layout};
+use batbut::images::{Bitmap, Image, Images};
+use batbut::layout::{Content, ImageBox, Layout, Line, Rect, layout};
 use batbut::style::Styles;
 use batbut::{html, paint};
 use cosmic_text::{Color, SwashCache, fontdb};
@@ -23,11 +27,68 @@ fn ahem() -> Fonts {
     Fonts::new("en-US".into(), db)
 }
 
+struct Page {
+    dom: Dom,
+    styles: Styles,
+    images: Images,
+    fonts: Fonts,
+}
+
+impl Page {
+    fn new(html: &str) -> Self {
+        Self::from_dom(html::parse(html.as_bytes()).unwrap())
+    }
+
+    fn from_dom(dom: Dom) -> Self {
+        let fonts = ahem();
+        Self {
+            styles: Styles::new(&dom, &HashMap::new(), &fonts),
+            dom,
+            images: Images::default(),
+            fonts,
+        }
+    }
+
+    fn parts(&mut self) -> (Content<'_>, &mut Fonts) {
+        let content = Content {
+            dom: &self.dom,
+            styles: &self.styles,
+            images: &self.images,
+        };
+        (content, &mut self.fonts)
+    }
+
+    fn lay_out(&mut self, width: u32, scale: f32) -> Layout {
+        let (content, fonts) = self.parts();
+        layout(content, fonts, width, scale)
+    }
+
+    fn start(&mut self, width: u32) -> Layout {
+        Layout::new(self.parts().0, width, 1.0)
+    }
+
+    fn extend(&mut self, layout: &mut Layout, bottom: f32) {
+        let (content, fonts) = self.parts();
+        layout.extend_to(content, fonts, bottom);
+    }
+
+    fn paint(&mut self, layout: &Layout, width: u32, height: u32, scroll: u32) -> Vec<u32> {
+        let mut pixels = vec![0x0012_3456; (width * height) as usize];
+        paint::paint(
+            layout,
+            &self.images,
+            &mut self.fonts,
+            &mut SwashCache::new(),
+            &mut pixels,
+            width,
+            scroll,
+        );
+        pixels
+    }
+}
+
 fn lay_out(page: &str, width: u32, scale: f32) -> Layout {
-    let mut fonts = ahem();
-    let dom = html::parse(page.as_bytes()).unwrap();
-    let styles = Styles::new(&dom, &fonts);
-    layout(&dom, &styles, &mut fonts, width, scale)
+    Page::new(page).lay_out(width, scale)
 }
 
 /// The left edge and number of glyphs of every line, spaces included. Markers
@@ -61,20 +122,9 @@ fn pixels(page: &str, width: u32, height: u32) -> Vec<u32> {
 }
 
 fn scrolled_pixels(page: &str, width: u32, height: u32, scroll: u32) -> Vec<u32> {
-    let mut fonts = ahem();
-    let dom = html::parse(page.as_bytes()).unwrap();
-    let styles = Styles::new(&dom, &fonts);
-    let layout = layout(&dom, &styles, &mut fonts, width, 1.0);
-    let mut pixels = vec![0x0012_3456; (width * height) as usize];
-    paint::paint(
-        &layout,
-        &mut fonts,
-        &mut SwashCache::new(),
-        &mut pixels,
-        width,
-        scroll,
-    );
-    pixels
+    let mut page = Page::new(page);
+    let layout = page.lay_out(width, 1.0);
+    page.paint(&layout, width, height, scroll)
 }
 
 fn tops(page: &str) -> Vec<f32> {
@@ -182,10 +232,7 @@ fn deep_nesting_does_not_overflow_the_stack() {
     }
     dom.append_text(parent, "deep".into());
 
-    let mut fonts = ahem();
-    let styles = Styles::new(&dom, &fonts);
-    let layout = layout(&dom, &styles, &mut fonts, 800, 1.0);
-    assert_eq!(layout.lines.len(), 1);
+    assert_eq!(Page::from_dom(dom).lay_out(800, 1.0).lines.len(), 1);
 }
 
 #[test]
@@ -389,17 +436,15 @@ fn long_page() -> String {
 
 #[test]
 fn layout_stops_below_what_is_needed() {
-    let (mut fonts, page) = (ahem(), long_page());
-    let dom = html::parse(page.as_bytes()).unwrap();
-    let styles = Styles::new(&dom, &fonts);
-    let whole = layout(&dom, &styles, &mut fonts, 200, 1.0);
+    let mut page = Page::new(&long_page());
+    let whole = page.lay_out(200, 1.0);
 
-    let mut partial = Layout::new(&dom, &styles, 200, 1.0);
-    partial.extend_to(&dom, &styles, &mut fonts, 1000.0);
+    let mut partial = page.start(200);
+    page.extend(&mut partial, 1000.0);
     assert!(!partial.is_complete());
     assert!(partial.height >= 1000.0 && partial.height < 1200.0);
     // Every section is the same, so the guess should be good.
-    let estimate = partial.estimated_height(&dom) / whole.height;
+    let estimate = partial.estimated_height(&page.dom) / whole.height;
     assert!((0.9..1.1).contains(&estimate), "{estimate}");
 
     // The last section is not finished, but already has its borders.
@@ -407,26 +452,29 @@ fn layout_stops_below_what_is_needed() {
     assert_eq!(bottom, Some(partial.height.round() as i32));
 }
 
+fn assert_same_layout(actual: &Layout, expected: &Layout) {
+    assert_eq!(actual.height, expected.height);
+    assert_eq!(actual.rects, expected.rects);
+    assert_eq!(actual.images, expected.images);
+    assert_eq!(
+        format!("{:?}", actual.lines),
+        format!("{:?}", expected.lines)
+    );
+    assert_eq!(format!("{:?}", actual.runs), format!("{:?}", expected.runs));
+}
+
 #[test]
 fn layout_in_steps_gives_the_same_result() {
-    let (mut fonts, page) = (ahem(), long_page());
-    let dom = html::parse(page.as_bytes()).unwrap();
-    let styles = Styles::new(&dom, &fonts);
-    let whole = layout(&dom, &styles, &mut fonts, 200, 1.0);
+    let mut page = Page::new(&long_page());
+    let whole = page.lay_out(200, 1.0);
 
-    let mut stepwise = Layout::new(&dom, &styles, 200, 1.0);
+    let mut stepwise = page.start(200);
     let mut bottom = 0.0;
     while !stepwise.is_complete() {
         bottom += 10.0;
-        stepwise.extend_to(&dom, &styles, &mut fonts, bottom);
+        page.extend(&mut stepwise, bottom);
     }
-    assert_eq!(stepwise.height, whole.height);
-    assert_eq!(stepwise.rects, whole.rects);
-    assert_eq!(
-        format!("{:?}", stepwise.lines),
-        format!("{:?}", whole.lines)
-    );
-    assert_eq!(format!("{:?}", stepwise.runs), format!("{:?}", whole.runs));
+    assert_same_layout(&stepwise, &whole);
 }
 
 #[test]
@@ -451,20 +499,20 @@ fn long_preformatted_text_is_laid_out_in_pieces() {
 
 #[test]
 fn position_survives_a_change_of_width() {
-    let (mut fonts, page) = (ahem(), long_page());
-    let dom = html::parse(page.as_bytes()).unwrap();
-    let styles = Styles::new(&dom, &fonts);
-    let wide = layout(&dom, &styles, &mut fonts, 800, 1.0);
-    let narrow = layout(&dom, &styles, &mut fonts, 150, 1.0);
+    let mut page = Page::new(&long_page());
+    let wide = page.lay_out(800, 1.0);
+    let narrow = page.lay_out(150, 1.0);
 
     for top in [0.0, 5.0, 1234.0] {
-        let mut target = Layout::new(&dom, &styles, 150, 1.0);
-        let moved = target.find(&dom, &styles, &mut fonts, wide.anchor(top));
+        let mut target = page.start(150);
+        let (content, fonts) = page.parts();
+        let moved = target.find(content, fonts, wide.anchor(top));
         assert!(!target.is_complete());
         assert_eq!(moved == 0.0, top == 0.0);
 
-        let mut target = Layout::new(&dom, &styles, 800, 1.0);
-        let back = target.find(&dom, &styles, &mut fonts, narrow.anchor(moved));
+        let mut target = page.start(800);
+        let (content, fonts) = page.parts();
+        let back = target.find(content, fonts, narrow.anchor(moved));
         assert_close(&[back], &[top]);
     }
 }
@@ -504,10 +552,16 @@ fn only_fonts_in_use_are_opened() {
     }
     db.set_serif_family("Ahem");
     let mut fonts = Fonts::new("en-US".into(), db);
+    let images = Images::default();
     let mut in_use = |page: &str| {
-        let dom = html::parse(page.as_bytes()).unwrap();
-        let styles = Styles::new(&dom, &fonts);
-        layout(&dom, &styles, &mut fonts, 800, 1.0);
+        let dom = &html::parse(page.as_bytes()).unwrap();
+        let styles = &Styles::new(dom, &HashMap::new(), &fonts);
+        let content = Content {
+            dom,
+            styles,
+            images: &images,
+        };
+        layout(content, &mut fonts, 800, 1.0);
         fonts.system().db().len()
     };
     assert_eq!(in_use("<p style='font-family: Other'></p>a<b>b</b>"), 1);
@@ -523,4 +577,230 @@ fn fallback_fonts_are_found_by_character() {
     // It is in use now, so there is nothing to gain from trying again.
     assert!(!fonts.add_fallbacks(['a', 'b'].into_iter()));
     assert!(fonts.find(&FontFamily::Named("AHEM".into())).is_some());
+}
+
+/// The node of the image with this `alt` text.
+fn image_node(page: &Page, alt: &str) -> NodeId {
+    let mut next = Some(Dom::DOCUMENT);
+    while let Some(node) = next {
+        if let NodeData::Element(element) = &page.dom.node(node).data
+            && element.attribute(&local_name!("alt")) == Some(alt)
+        {
+            return node;
+        }
+        next = page.dom.next(node, true);
+    }
+    panic!("no image {alt}");
+}
+
+/// Left, top, width and height of every image.
+fn places(layout: &Layout) -> Vec<[f32; 4]> {
+    let place = |image: &ImageBox| [image.left, image.top, image.width, image.height];
+    layout.images.iter().map(place).collect()
+}
+
+fn loaded(width: u32, height: u32) -> Image {
+    Image::Loaded {
+        size: (width, height),
+        bitmap: None,
+    }
+}
+
+#[test]
+fn inline_images_stand_on_the_baseline() {
+    let page = "<body style='margin: 0'>ab<img src=x width=20 height=100>cd<br>ef";
+    let layout = lay_out(page, 800, 1.0);
+    // Ahem text goes 12.8 pixels above and 3.2 below its baseline, and the line
+    // is 19.2 pixels high.
+    let baseline = 1.6 + 12.8;
+    assert_eq!(places(&layout), [[32.0, 0.0, 20.0, 100.0]]);
+    assert_close(&tops(page), &[0.0, 100.0 + 19.2 - baseline]);
+    assert_eq!(layout.runs(&layout.lines[0])[0].baseline, 100.0);
+    // Two glyphs, the image, and two more glyphs.
+    let runs = layout.runs(&layout.lines[0]);
+    let last = layout.glyphs(runs.last().unwrap()).last().unwrap();
+    assert_eq!(last.x.round(), 32.0 + 20.0 + 16.0);
+}
+
+#[test]
+fn images_can_be_aligned_to_the_line() {
+    let top = |align: &str| {
+        let page = format!(
+            "<body style='margin: 0'>a<img src=x width=9 height=100 style='vertical-align: {align}'>"
+        );
+        let layout = lay_out(&page, 800, 1.0);
+        (layout.height, layout.runs[0].baseline)
+    };
+    let baseline = 1.6 + 12.8_f32;
+    assert_eq!(top("top"), (100.0, baseline.trunc()));
+    assert_eq!(top("bottom").1, (100.0 - 19.2 + baseline).trunc());
+    assert_eq!(top("middle").1, 50.0 + 4.0);
+    assert_eq!(top("-10px").1, 100.0 - 10.0);
+}
+
+#[test]
+fn block_images_are_centered_by_auto_margins() {
+    let page = "<body style='margin: 0'>a<img src=x width=100 height=50 \
+        style='display: block; margin: 10px auto; border: 1px solid'>b";
+    let layout = lay_out(page, 300, 1.0);
+    assert_eq!(places(&layout), [[100.0, 19.2 + 10.0 + 1.0, 100.0, 50.0]]);
+    assert_close(&tops(page), &[0.0, 19.2 + 10.0 + 52.0 + 10.0]);
+    assert_eq!(layout.rects[0].left, 99);
+}
+
+#[test]
+fn css_overrides_image_attributes() {
+    let size = |css: &str| {
+        let page = format!("<style>img {{ {css} }}</style><img src=x width=400 height=200>");
+        let [_, _, width, height] = places(&lay_out(&page, 216, 1.0))[0];
+        (width, height)
+    };
+    assert_eq!(size(""), (400.0, 200.0));
+    assert_eq!(size("max-width: 100%; height: auto"), (200.0, 100.0));
+    assert_eq!(size("width: 50%; height: 10px"), (100.0, 10.0));
+}
+
+#[test]
+fn images_without_source_show_their_text() {
+    assert_eq!(lines("a<img alt='bcd'>", 800), [(8, 4)]);
+    assert_eq!(lines("a<img alt=''>", 800), [(8, 1)]);
+    let mut page = Page::new("<img src=x alt=abc>");
+    assert_eq!(page.lay_out(800, 1.0).images.len(), 1);
+    page.images.insert(image_node(&page, "abc"), Image::Failed);
+    let layout = page.lay_out(800, 1.0);
+    assert!(layout.images.is_empty());
+    assert_eq!(layout.lines.len(), 1);
+}
+
+#[test]
+fn huge_paragraphs_are_laid_out_in_pieces() {
+    let text = "word ".repeat(40_000);
+    let layout = lay_out(&format!("<p>a <b>{text}</b>"), 800, 1.0);
+    let glyphs: usize = layout
+        .lines
+        .iter()
+        .map(|line| glyph_count(&layout, line))
+        .sum();
+    // Spaces at the end of lines may be left out, but no words.
+    assert!((160_000..=200_002).contains(&glyphs), "{glyphs}");
+    // All lines are equally far apart, also where a piece ends.
+    let gaps: Vec<_> = layout
+        .lines
+        .windows(2)
+        .map(|two| two[1].top - two[0].top)
+        .collect();
+    assert!(gaps.iter().all(|gap| (gap - gaps[0]).abs() < 0.1));
+
+    let layout = lay_out(&format!("<p>{}", "a".repeat(300_000)), 800, 1.0);
+    assert_eq!(layout.lines.len(), 3);
+}
+
+#[test]
+fn long_words_without_a_font_take_little_time() {
+    let start = std::time::Instant::now();
+    let layout = lay_out(&format!("<p>{}", "\u{10FFFF}".repeat(50_000)), 800, 1.0);
+    assert!(!layout.lines.is_empty());
+    // About a hundred times as long as it should take.
+    assert!(start.elapsed().as_secs() < 60);
+}
+
+fn glyph_count(layout: &Layout, line: &Line) -> usize {
+    let runs = layout.runs(line).iter();
+    runs.map(|run| layout.glyphs(run).len()).sum()
+}
+
+#[test]
+fn broken_images_become_text_of_their_own() {
+    let html =
+        "<style>img { color: red; display: block; margin: 0 }</style>a<img src=x alt='b c'>d";
+    let mut page = Page::new(html);
+    let image = page.lay_out(800, 1.0).images[0].node;
+    page.images.insert(image, Image::Failed);
+    let layout = page.lay_out(800, 1.0);
+    assert!(layout.images.is_empty());
+    let colors: Vec<_> = layout
+        .lines
+        .iter()
+        .map(|line| layout.runs(line)[0].color)
+        .collect();
+    assert_eq!(colors, [Color::rgb(0, 0, 0), RED, Color::rgb(0, 0, 0)]);
+}
+
+#[test]
+fn images_for_counting_readers_are_left_out() {
+    let page = "<img src=x width=1 height=1 alt=a><img src=x width=0 height=0>";
+    assert!(lay_out(page, 800, 1.0).images.is_empty());
+    assert_eq!(
+        lay_out("<img src=x width=1 height=9>", 800, 1.0)
+            .images
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn layout_continues_from_an_image_once_its_size_is_known() {
+    let text = "<p>aaa bbb ccc</p>".repeat(20);
+    let html = format!(
+        "{text}<div style='border: 1px solid'>x <b>y<img src=1 alt=first></b> z</div>{text}\
+         <img src=2 alt=second width=10>{text}"
+    );
+    let mut page = Page::new(&html);
+    let mut layout = page.lay_out(200, 1.0);
+    for (alt, width, height) in [("second", 30, 60), ("first", 70, 90)] {
+        let node = image_node(&page, alt);
+        let before = layout.height;
+        page.images.insert(node, loaded(width, height));
+        layout.rewind(node);
+        page.extend(&mut layout, f32::INFINITY);
+        assert!(layout.height > before);
+        assert_same_layout(&layout, &page.lay_out(200, 1.0));
+
+        // Its size is final now, so nothing has to be done again.
+        layout.rewind(node);
+        assert!(layout.is_complete());
+    }
+}
+
+#[test]
+fn images_are_drawn_and_stretched() {
+    let mut page = Page::new(
+        "<body style='margin: 0; background: blue'><img src=x alt=i width=4 height=2 \
+         style='vertical-align: top'>",
+    );
+    let node = image_node(&page, "i");
+    let layout = page.lay_out(6, 1.0);
+    let mut draw = |width, height, pixels: &[u32]| {
+        let bitmap = Bitmap {
+            width,
+            height,
+            pixels: pixels.into(),
+            opaque: pixels.iter().all(|pixel| pixel >> 24 == 255),
+        };
+        let image = Image::Loaded {
+            size: (width, height),
+            bitmap: Some(Arc::new(bitmap)),
+        };
+        page.images.insert(node, image);
+        page.paint(&layout, 6, 2, 0)
+    };
+
+    let (r, g) = (0xFFFF_0000, 0xFF00_FF00);
+    let (red, green, blue) = (0xFF_0000, 0xFF00, 0xFF);
+    assert_eq!(
+        draw(4, 2, &[r, g, r, g, g, g, g, g]),
+        [
+            [red, green, red, green, blue, blue],
+            [green, green, green, green, blue, blue]
+        ]
+        .concat()
+    );
+    // Half of the red and blue each, where alpha is half.
+    let half = draw(4, 2, &[0x8080_0000; 8]);
+    assert_eq!(half[0], 0x0080_007F);
+    // Nothing at all where it is transparent.
+    assert_eq!(draw(4, 2, &[0; 8]), [blue; 12]);
+    // One pixel becomes eight.
+    let stretched = draw(1, 1, &[r]);
+    assert_eq!(stretched[..6], [red, red, red, red, blue, blue]);
 }

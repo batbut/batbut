@@ -44,6 +44,8 @@ pub struct Style {
     pub text_decoration: TextDecoration,
     /// How far text is raised above the line it is in, for `<sup>` and `<sub>`.
     pub raise: f32,
+    /// Where an image goes in the line it is in.
+    pub image_align: ImageAlign,
     pub white_space: WhiteSpace,
     pub list_style: ListStyle,
     /// `None` is `auto`. In the order of [`Side::ALL`], like everything per side.
@@ -52,6 +54,9 @@ pub struct Style {
     pub border: [Border; 4],
     pub width: Option<Length>,
     pub max_width: Option<Length>,
+    /// Only used for images.
+    pub height: Option<Length>,
+    pub max_height: Option<Length>,
     /// Whether `width` and `max_width` include padding and border.
     pub border_box: bool,
 }
@@ -61,6 +66,14 @@ pub enum Length {
     Px(f32),
     /// Of the width of the containing block. 1.0 is 100%.
     Percent(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageAlign {
+    Baseline,
+    Middle,
+    Top,
+    Bottom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +104,7 @@ impl Style {
             line_through: false,
         },
         raise: 0.0,
+        image_align: ImageAlign::Baseline,
         white_space: WhiteSpace::Normal,
         list_style: ListStyle::Disc,
         margin: [Some(Length::Px(0.0)); 4],
@@ -102,6 +116,8 @@ impl Style {
         }; 4],
         width: None,
         max_width: None,
+        height: None,
+        max_height: None,
         border_box: false,
     };
 
@@ -155,7 +171,10 @@ impl Style {
             Property::LineHeight => self.line_height = from.line_height,
             Property::TextAlign => self.text_align = from.text_align,
             Property::TextDecoration => self.text_decoration = from.text_decoration,
-            Property::VerticalAlign => self.raise = from.raise,
+            Property::VerticalAlign => {
+                self.raise = from.raise;
+                self.image_align = from.image_align;
+            }
             Property::WhiteSpace => self.white_space = from.white_space,
             Property::ListStyle => self.list_style = from.list_style,
             Property::Margin(side) => self.margin[side as usize] = from.margin[side as usize],
@@ -171,6 +190,8 @@ impl Style {
             }
             Property::Width => self.width = from.width,
             Property::MaxWidth => self.max_width = from.max_width,
+            Property::Height => self.height = from.height,
+            Property::MaxHeight => self.max_height = from.max_height,
             Property::BoxSizing => self.border_box = from.border_box,
         }
     }
@@ -185,9 +206,10 @@ pub struct Styles {
 }
 
 impl Styles {
-    /// Applies the built-in stylesheet, every `<style>` and all `style` attributes.
-    pub fn new(dom: &Dom, fonts: &Fonts) -> Self {
-        let mut cascade = Cascade::new(dom, fonts);
+    /// Applies the built-in stylesheet, `sheets` by the `<link>` they are for,
+    /// every `<style>` and all `style` attributes.
+    pub fn new(dom: &Dom, sheets: &HashMap<NodeId, String>, fonts: &Fonts) -> Self {
+        let mut cascade = Cascade::new(dom, sheets, fonts);
         let mut ids = vec![0; dom.len()];
         let mut next = Some(Dom::DOCUMENT);
         while let Some(node) = next {
@@ -230,13 +252,15 @@ struct Cascade<'a> {
 }
 
 impl<'a> Cascade<'a> {
-    fn new(dom: &Dom, fonts: &'a Fonts) -> Self {
+    fn new(dom: &Dom, sheets: &HashMap<NodeId, String>, fonts: &'a Fonts) -> Self {
         let mut rules = RuleSet::default();
         rules.add(css::parse_stylesheet(include_str!("ua.css")), false);
 
         let mut next = Some(Dom::DOCUMENT);
         while let Some(node) = next {
-            if let NodeData::Element(element) = &dom.node(node).data
+            if let Some(css) = sheets.get(&node) {
+                rules.add(css::parse_stylesheet(css), true);
+            } else if let NodeData::Element(element) = &dom.node(node).data
                 && element.name.ns == ns!(html)
                 && element.name.local == local_name!("style")
                 && applies_to_screen(element)
@@ -266,17 +290,16 @@ impl<'a> Cascade<'a> {
         let inline = element
             .attribute(&local_name!("style"))
             .map(css::parse_declarations);
-        if inline.is_none()
-            && let Some(&id) = self.shared.get(&key)
-        {
+        let hints = size_hints(element);
+        let is_shared = inline.is_none() && hints.is_none();
+        if is_shared && let Some(&id) = self.shared.get(&key) {
             return id;
         }
 
-        let blocks: Vec<&Declarations> = key[1..]
+        let rules = key[1..]
             .iter()
-            .map(|&block| &self.rules.blocks[block as usize])
-            .chain(&inline)
-            .collect();
+            .map(|&block| &self.rules.blocks[block as usize]);
+        let blocks: Vec<&Declarations> = hints.iter().chain(rules).chain(&inline).collect();
         let style = compute(
             &self.styles[parent as usize],
             &blocks,
@@ -296,15 +319,47 @@ impl<'a> Cascade<'a> {
 
         let id = self.styles.len() as u32;
         self.styles.push(style);
-        if inline.is_none() {
+        if is_shared {
             self.shared.insert(key, id);
         }
         id
     }
 }
 
+/// The `width` and `height` attributes of an image, which any CSS overrides.
+fn size_hints(element: &Element) -> Option<Declarations> {
+    if element.name.local != local_name!("img") {
+        return None;
+    }
+    let width = element.attribute(&local_name!("width")).and_then(dimension);
+    let height = element
+        .attribute(&local_name!("height"))
+        .and_then(dimension);
+    let width = width.map(|width| Declaration::Width(Some(width)));
+    let height = height.map(|height| Declaration::Height(Some(height)));
+    let normal: Vec<_> = width.into_iter().chain(height).collect();
+    (!normal.is_empty()).then_some(Declarations {
+        normal,
+        important: Vec::new(),
+    })
+}
+
+/// Parses an attribute such as `100`, `100px` or `50%`.
+pub(crate) fn dimension(value: &str) -> Option<css::Length> {
+    let value = value.trim_ascii_start();
+    let end = value
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(value.len());
+    let number: f32 = value[..end].parse().ok()?;
+    Some(if value[end..].starts_with('%') {
+        css::Length::Percent(number / 100.0)
+    } else {
+        css::Length::Px(number)
+    })
+}
+
 /// Whether the `media` attribute, if any, allows use on a screen.
-fn applies_to_screen(element: &Element) -> bool {
+pub(crate) fn applies_to_screen(element: &Element) -> bool {
     let media = element.attribute(&local_name!("media")).unwrap_or_default();
     ["", "all", "screen"].contains(&media.trim())
 }
@@ -413,11 +468,20 @@ fn compute(
             }
             &Declaration::TextAlign(align) => style.text_align = align,
             &Declaration::TextDecoration(decoration) => style.text_decoration = decoration,
-            Declaration::VerticalAlign(align) => {
+            &Declaration::VerticalAlign(align) => {
+                style.image_align = match align {
+                    VerticalAlign::Middle => ImageAlign::Middle,
+                    VerticalAlign::Top => ImageAlign::Top,
+                    VerticalAlign::Bottom => ImageAlign::Bottom,
+                    _ => ImageAlign::Baseline,
+                };
                 style.raise = match align {
-                    VerticalAlign::Baseline => 0.0,
                     VerticalAlign::Super => parent.font_size / 3.0,
                     VerticalAlign::Sub => parent.font_size / -5.0,
+                    // Of the line height, which may still change.
+                    VerticalAlign::Length(css::Length::Percent(part)) => 1.2 * em * part,
+                    VerticalAlign::Length(length) => px(length, em, rem),
+                    _ => 0.0,
                 };
             }
             &Declaration::WhiteSpace(white_space) => style.white_space = white_space,
@@ -435,6 +499,8 @@ fn compute(
             &Declaration::BorderColor(side, color) => style.border[side as usize].color = color,
             &Declaration::Width(width) => style.width = width.map(length),
             &Declaration::MaxWidth(width) => style.max_width = width.map(length),
+            &Declaration::Height(height) => style.height = height.map(length),
+            &Declaration::MaxHeight(height) => style.max_height = height.map(length),
             &Declaration::BorderBox(border_box) => style.border_box = border_box,
         }
     }
@@ -548,7 +614,7 @@ mod tests {
     fn styles(page: &str) -> (Dom, Styles) {
         let fonts = Fonts::new("en-US".into(), fontdb::Database::new());
         let dom = html::parse(page.as_bytes()).unwrap();
-        let styles = Styles::new(&dom, &fonts);
+        let styles = Styles::new(&dom, &HashMap::new(), &fonts);
         (dom, styles)
     }
 

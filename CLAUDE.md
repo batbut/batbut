@@ -39,9 +39,10 @@ tahap ada di `README.md`.
 - Kode sendiri tidak memakai `unsafe`.
 
 - Buat sendiri: DOM, cascade style, layout, paint, manajemen tab.
-- Pakai library: `html5ever`, `cssparser`, `cosmic-text`, `winit`, dan
-  `softbuffer` (sudah dipakai), lalu `rustls`, QuickJS, dan `tiny-skia` saat
-  dibutuhkan (kotak biasa cukup digambar langsung). Jangan menulis TLS atau
+- Pakai library: `html5ever`, `cssparser`, `cosmic-text`, `winit`, `softbuffer`,
+  `ureq` + `rustls` (`ring`), dan decoder gambar tanpa `unsafe` (sudah dipakai),
+  lalu QuickJS dan `tiny-skia` saat dibutuhkan (kotak biasa cukup digambar
+  langsung). Jangan menulis TLS atau
   kriptografi sendiri.
 - DOM disimpan dalam arena dengan indeks `u32`, bukan pointer per node.
 - Style hasil hitungan dipakai bersama oleh elemen yang sama.
@@ -51,10 +52,23 @@ tahap ada di `README.md`.
 ## Kode
 
 Alur: `html.rs` → `dom.rs` → `style.rs` → `layout.rs` → `paint.rs` → `window.rs`.
+`page.rs` mengurus halaman dari alamat sampai siap ditata, memakai `loader.rs`
+(thread yang hanya hidup saat ada pekerjaan) → `net.rs` → `cache.rs`; gambar di
+`images.rs` dan `decode.rs`. Hanya `paint.rs` dan `window.rs` yang boleh tahu soal
+piksel dan jendela, supaya engine bisa dipakai tanpa jendela.
 CSS dibaca `css.rs`, selector dicocokkan `selector.rs`, font diatur `fonts.rs`, dan
 gaya bawaan browser ada di `ua.css`.
 
 - Jalankan: `cargo run -- tests/pages/styled.html`.
+- Semua aturan tentang apa yang boleh dijangkau halaman ada di `net.rs`
+  (`permitted`, `Addresses`, `CachingResolver`). Jangan membuka koneksi di tempat
+  lain.
+- Setiap format gambar baru di `decode.rs` harus memeriksa ukuran sebelum
+  mengalokasikan memori, dan ikut dalam tes `broken_files_do_no_harm`.
+- Tes jaringan (`tests/loading.rs`) memakai server di dalam tes, bukan internet.
+- `idna_adapter` di `Cargo.lock` sengaja 1.0.0 supaya tabel Unicode ICU tidak
+  ikut. Kalau `cargo update` menaikkannya:
+  `cargo update -p idna_adapter --precise 1.0.0`.
 - Menambah properti CSS: `Property`, `Declaration`, dan `longhand` di `css.rs`,
   lalu `Style` dan `compute` di `style.rs`.
 - Tes layout (`tests/rendering.rs`) memakai font Ahem yang tiap glyph-nya kotak
@@ -83,7 +97,9 @@ Batasan yang sudah diketahui:
 - CSS yang belum didukung tercantum di `README.md`. Aturan `@` dilewati utuh.
 - Flex, grid, dan tabel masih ditumpuk sebagai blok biasa (tahap 5).
 - `<sub>` dan `<sup>` tidak menambah tinggi baris seperti di Chromium.
-- Style masih dihitung untuk seluruh halaman di awal.
+- Style masih dihitung untuk seluruh halaman di awal, setelah semua stylesheet
+  datang (paling lama 10 detik per berkas).
+- Gambar yang gagal dimuat dan ukurannya sudah pasti tampil kosong, tanpa `alt`.
 - Setiap start mengindeks semua font sistem (sekitar 60 ms CPU di Windows). Indeks
   yang disimpan di disk adalah penghematan berikutnya.
 - Tombol End menata sisa halaman sekaligus: HTML 1,2 MB butuh sekitar 1,4 detik.

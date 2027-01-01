@@ -60,6 +60,10 @@ pub enum Declaration {
     Width(Option<Length>),
     /// `None` is `none`.
     MaxWidth(Option<Length>),
+    /// `None` is `auto`.
+    Height(Option<Length>),
+    /// `None` is `none`.
+    MaxHeight(Option<Length>),
     /// Whether `width` includes padding and border.
     BorderBox(bool),
 }
@@ -86,6 +90,8 @@ pub enum Property {
     BorderColor(Side),
     Width,
     MaxWidth,
+    Height,
+    MaxHeight,
     BoxSizing,
 }
 
@@ -189,11 +195,16 @@ pub struct TextDecoration {
     pub line_through: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VerticalAlign {
     Baseline,
     Sub,
     Super,
+    Middle,
+    Top,
+    Bottom,
+    /// Above the baseline.
+    Length(Length),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,6 +399,8 @@ fn longhands(name: &str) -> Vec<Property> {
         "list-style" | "list-style-type" => vec![P::ListStyle],
         "width" => vec![P::Width],
         "max-width" => vec![P::MaxWidth],
+        "height" => vec![P::Height],
+        "max-height" => vec![P::MaxHeight],
         "box-sizing" => vec![P::BoxSizing],
         "margin" => each(&Side::ALL, P::Margin),
         "padding" => each(&Side::ALL, P::Padding),
@@ -514,14 +527,7 @@ fn longhand(property: Property, input: &mut Parser) -> Result<Declaration> {
             ],
         )?),
         Property::TextDecoration => Declaration::TextDecoration(text_decoration(input)?),
-        Property::VerticalAlign => Declaration::VerticalAlign(keyword(
-            input,
-            &[
-                ("baseline", VerticalAlign::Baseline),
-                ("sub", VerticalAlign::Sub),
-                ("super", VerticalAlign::Super),
-            ],
-        )?),
+        Property::VerticalAlign => Declaration::VerticalAlign(vertical_align(input)?),
         Property::WhiteSpace => Declaration::WhiteSpace(keyword(
             input,
             &[
@@ -541,6 +547,8 @@ fn longhand(property: Property, input: &mut Parser) -> Result<Declaration> {
         Property::BorderColor(side) => Declaration::BorderColor(side, color(input)?),
         Property::Width => Declaration::Width(length_or(input, "auto", positive_length)?),
         Property::MaxWidth => Declaration::MaxWidth(length_or(input, "none", positive_length)?),
+        Property::Height => Declaration::Height(length_or(input, "auto", positive_length)?),
+        Property::MaxHeight => Declaration::MaxHeight(length_or(input, "none", positive_length)?),
         Property::BoxSizing => Declaration::BorderBox(keyword(
             input,
             &[("content-box", false), ("border-box", true)],
@@ -595,6 +603,25 @@ fn length_or(
         return Ok(None);
     }
     parse(input).map(Some)
+}
+
+fn vertical_align(input: &mut Parser) -> Result<VerticalAlign> {
+    if let Ok(length) = input.try_parse(length) {
+        return Ok(VerticalAlign::Length(length));
+    }
+    keyword(
+        input,
+        &[
+            ("baseline", VerticalAlign::Baseline),
+            ("sub", VerticalAlign::Sub),
+            ("super", VerticalAlign::Super),
+            ("middle", VerticalAlign::Middle),
+            ("top", VerticalAlign::Top),
+            ("text-top", VerticalAlign::Top),
+            ("bottom", VerticalAlign::Bottom),
+            ("text-bottom", VerticalAlign::Bottom),
+        ],
+    )
 }
 
 fn display(input: &mut Parser) -> Result<Display> {

@@ -1,0 +1,476 @@
+//! Loads things from a server that runs inside the test.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use batbut::cache::Cache;
+use batbut::dom::NodeId;
+use batbut::fonts::Fonts;
+use batbut::images::Image;
+use batbut::layout::Layout;
+use batbut::loader::{Event, Loader};
+use batbut::net::{Client, Kind, Origin, Response};
+use batbut::page::{Change, Page};
+use cosmic_text::fontdb;
+use url::Url;
+
+const IMAGE: &[u8] = include_bytes!("images/lossless.webp");
+
+/// Answers requests and remembers them.
+struct Server {
+    address: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    /// `answer` gets the path and the whole request, and returns everything from
+    /// the status code on.
+    fn start(answer: impl Fn(&str, &str) -> Vec<u8> + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        let answer = Arc::new(answer);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (log, answer) = (log.clone(), answer.clone());
+                thread::spawn(move || respond(stream, &log, &*answer));
+            }
+        });
+        Self { address, requests }
+    }
+
+    fn url(&self, path: &str) -> Url {
+        Url::parse(&format!("{}{path}", self.address)).unwrap()
+    }
+
+    /// The paths that were asked for, in alphabetical order.
+    fn paths(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        let path = |request: &String| request.split(' ').nth(1).unwrap().to_owned();
+        let mut paths: Vec<_> = requests.iter().map(path).collect();
+        paths.sort();
+        paths
+    }
+}
+
+fn respond(
+    mut stream: TcpStream,
+    log: &Mutex<Vec<String>>,
+    answer: &dyn Fn(&str, &str) -> Vec<u8>,
+) {
+    let mut request = String::new();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    while !request.ends_with("\r\n\r\n") {
+        if reader.read_line(&mut request).unwrap_or(0) == 0 {
+            return;
+        }
+    }
+    let path = request.split(' ').nth(1).unwrap().to_owned();
+    log.lock().unwrap().push(request.clone());
+    let _ = stream.write_all(b"HTTP/1.1 ");
+    let _ = stream.write_all(&answer(&path, &request));
+}
+
+fn answer(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
+    let mut answer = format!("{status}\r\nConnection: close\r\n");
+    for header in headers {
+        answer.push_str(&format!("{header}\r\n"));
+    }
+    answer.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    [answer.as_bytes(), body].concat()
+}
+
+/// A cache in an empty folder that is removed again at the end.
+struct TestCache(PathBuf);
+
+impl TestCache {
+    fn new(name: &str) -> Self {
+        let name = format!("batbut-test-{}-{name}", std::process::id());
+        Self(std::env::temp_dir().join(name))
+    }
+
+    fn client(&self) -> Client {
+        let cache = Cache::open(self.0.clone(), 1 << 20).unwrap();
+        Client::new("test", Some(cache))
+    }
+}
+
+impl Drop for TestCache {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn get(client: &Client, url: &Url) -> Result<Response, String> {
+    let response = client.fetch(url, Kind::Document, None, false);
+    response.map_err(|error| error.to_string())
+}
+
+fn gzip(body: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(body).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn says_little_about_the_user() {
+    let server = Server::start(|_, _| answer("200 OK", &["Set-Cookie: a=b"], b"x"));
+    let client = Client::new("test", None);
+    for _ in 0..2 {
+        let response = get(&client, &server.url("/?q#secret")).unwrap();
+        assert_eq!(response.body, b"x");
+    }
+    for request in &*server.requests.lock().unwrap() {
+        let request = request.to_ascii_lowercase();
+        let mut names: Vec<_> = request
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split(':').next())
+            .filter(|name| !name.is_empty())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["accept", "accept-encoding", "host", "user-agent"]);
+        assert!(!request.contains("secret"));
+    }
+}
+
+#[test]
+fn follows_redirects_but_not_forever() {
+    let server = Server::start(|path, _| match path {
+        "/a" => answer("302 Found", &["Location: b?c"], b""),
+        "/b?c" => answer(
+            "200 OK",
+            &["Content-Type: text/html; charset=UTF-8"],
+            b"here",
+        ),
+        "/file" => answer("301 Moved", &["Location: file:///etc/passwd"], b""),
+        _ => answer("301 Moved", &["Location: /loop"], b""),
+    });
+    let client = Client::new("test", None);
+    let response = get(&client, &server.url("/a")).unwrap();
+    assert_eq!(response.url, server.url("/b?c"));
+    assert_eq!(response.content_type, "text/html");
+    assert_eq!(response.charset.as_deref(), Some("UTF-8"));
+    assert!(response.is_local);
+    assert!(get(&client, &server.url("/file")).is_err());
+
+    assert!(get(&client, &server.url("/loop")).is_err());
+    let loops = server
+        .paths()
+        .iter()
+        .filter(|path| *path == "/loop")
+        .count();
+    assert_eq!(loops, 11);
+}
+
+#[test]
+fn pages_on_the_web_cannot_reach_local_servers() {
+    let server = Server::start(|_, _| answer("200 OK", &["Content-Type: image/png"], b"x"));
+    let client = Client::new("test", None);
+    let page = |is_local| Origin {
+        url: Url::parse("http://example.com/").unwrap(),
+        is_local,
+    };
+    let by_name = server.address.replace("127.0.0.1", "localhost");
+    for url in [server.url("/"), Url::parse(&by_name).unwrap()] {
+        let result = client.fetch(&url, Kind::Image, Some(&page(false)), false);
+        assert!(result.is_err());
+    }
+    assert!(server.paths().is_empty());
+    let result = client.fetch(&server.url("/"), Kind::Image, Some(&page(true)), false);
+    assert!(result.is_ok());
+}
+
+#[test]
+fn compressed_files_cannot_fill_the_memory() {
+    let bomb = gzip(&vec![0; 40 << 20]);
+    assert!(bomb.len() < 1 << 20);
+    let server = Server::start(move |path, _| {
+        let body = if path == "/bomb" {
+            &bomb
+        } else {
+            &gzip(b"hello")
+        };
+        answer("200 OK", &["Content-Encoding: gzip"], body)
+    });
+    let client = Client::new("test", None);
+    assert_eq!(get(&client, &server.url("/")).unwrap().body, b"hello");
+    let error = get(&client, &server.url("/bomb")).unwrap_err();
+    assert_eq!(error, "the file is too large");
+}
+
+#[test]
+fn files_that_end_early_are_not_used() {
+    let server = Server::start(|_, _| {
+        b"200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 9\r\n\r\nshort".to_vec()
+    });
+    let folder = TestCache::new("early");
+    let client = folder.client();
+    for _ in 0..2 {
+        assert!(get(&client, &server.url("/")).is_err());
+    }
+    assert_eq!(server.paths().len(), 2);
+}
+
+#[test]
+fn cache_saves_requests_and_downloads() {
+    let server = Server::start(|path, request| {
+        let request = request.to_ascii_lowercase();
+        let text = "Content-Type: text/plain";
+        match path {
+            "/fresh" => answer("200 OK", &["Cache-Control: max-age=60", text], b"fresh"),
+            "/private" => answer("200 OK", &["Cache-Control: no-store", "ETag: x"], b"new"),
+            _ if request.contains("if-none-match: w/\"1\"") => b"304 Not Modified\r\n\r\n".to_vec(),
+            _ => answer("200 OK", &["ETag: W/\"1\"", text], b"checked"),
+        }
+    });
+    let folder = TestCache::new("requests");
+    let client = folder.client();
+    for (path, body) in [
+        ("/fresh", "fresh"),
+        ("/checked", "checked"),
+        ("/private", "new"),
+    ] {
+        for _ in 0..2 {
+            let response = get(&client, &server.url(path)).unwrap();
+            assert_eq!(response.body, body.as_bytes());
+            if path != "/private" {
+                assert_eq!(response.content_type, "text/plain");
+            }
+        }
+    }
+    let expected = ["/checked", "/checked", "/fresh", "/private", "/private"];
+    assert_eq!(server.paths(), expected);
+
+    // Without checking, when an image comes back into view.
+    let again = client.fetch(&server.url("/checked"), Kind::Document, None, true);
+    assert_eq!(again.unwrap().body, b"checked");
+    assert_eq!(server.paths().len(), expected.len());
+    // Other sites cannot find out what is in there.
+    let page = Origin {
+        url: Url::parse("http://other.test/").unwrap(),
+        is_local: true,
+    };
+    let other = client.fetch(&server.url("/fresh"), Kind::Document, Some(&page), false);
+    assert!(other.is_ok());
+    assert_eq!(server.paths().len(), expected.len() + 1);
+}
+
+/// A page with everything around it that a window would have.
+struct View {
+    page: Page,
+    events: Receiver<Event>,
+    fonts: Fonts,
+}
+
+impl View {
+    fn open(url: Url) -> Self {
+        let (sender, events) = channel();
+        let loader = Loader::new(Client::new("test", None), move |event| {
+            let _ = sender.send(event);
+        });
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("fonts/Ahem.ttf").to_vec());
+        db.set_serif_family("Ahem");
+        db.set_sans_serif_family("Ahem");
+        db.set_monospace_family("Ahem");
+        Self {
+            page: Page::open(url, loader),
+            events,
+            fonts: Fonts::new("en-US".into(), db),
+        }
+    }
+
+    fn next(&mut self) -> Change {
+        let event = self.events.recv_timeout(Duration::from_secs(20)).unwrap();
+        self.page.handle(event, &self.fonts)
+    }
+
+    fn wait_for_content(&mut self) {
+        while self.next() != Change::Content {}
+    }
+
+    fn lay_out(&mut self) -> Layout {
+        let content = self.page.content().unwrap();
+        batbut::layout::layout(content, &mut self.fonts, 800, 1.0)
+    }
+
+    fn text(&self) -> String {
+        let dom = self.page.content().unwrap().dom;
+        let mut next = Some(batbut::dom::Dom::DOCUMENT);
+        let mut text = String::new();
+        while let Some(node) = next {
+            if let batbut::dom::NodeData::Text(part) = &dom.node(node).data {
+                text.push_str(part);
+            }
+            next = dom.next(node, true);
+        }
+        text
+    }
+
+    /// Waits for `count` images and returns where they are.
+    fn wait_for_images(&mut self, count: usize) -> Vec<NodeId> {
+        let mut loaded = Vec::new();
+        while loaded.len() < count {
+            match self.next() {
+                Change::Images(nodes) => loaded.extend(nodes),
+                change => panic!("{change:?}"),
+            }
+        }
+        loaded
+    }
+
+    fn has_bitmap(&self, node: NodeId) -> bool {
+        let image = self.page.content().unwrap().images.get(node);
+        matches!(
+            image,
+            Some(Image::Loaded {
+                bitmap: Some(_),
+                ..
+            })
+        )
+    }
+
+    fn is_idle(&self) -> bool {
+        self.events
+            .recv_timeout(Duration::from_millis(200))
+            .is_err()
+    }
+}
+
+/// Serves the same files to everyone.
+fn files(files: &[(&'static str, &'static str, &[u8])]) -> Server {
+    let answers: HashMap<_, _> = files
+        .iter()
+        .map(|(path, kind, body)| {
+            let header = format!("Content-Type: {kind}");
+            (*path, answer("200 OK", &[&header], body))
+        })
+        .collect();
+    Server::start(move |path, _| {
+        let missing = || answer("404 Not Found", &["Content-Type: text/html"], b"<p>gone");
+        answers.get(path).cloned().unwrap_or_else(missing)
+    })
+}
+
+#[test]
+fn pages_use_their_stylesheets() {
+    let html = b"<base href=/css/><title>Test</title>\
+        <link rel=stylesheet href=a.css><link rel=stylesheet href=missing.css>\
+        <link rel=stylesheet href=not-css.css><link rel=stylesheet media=print href=print.css>\
+        <link rel='alternate stylesheet' href=other.css><link rel=preload href=preload.css>\
+        <script src=script.js></script><iframe src=frame.html></iframe>\
+        <style>p { margin-left: 7px }</style><p>x";
+    let server = files(&[
+        ("/", "text/html", html),
+        (
+            "/css/a.css",
+            "text/css",
+            b"body { margin: 0 } p { margin-left: 5px; text-indent: 0 }",
+        ),
+        (
+            "/css/not-css.css",
+            "text/html",
+            b"p { margin-left: 100px !important }",
+        ),
+    ]);
+    let mut view = View::open(server.url("/"));
+    assert!(view.page.content().is_none());
+    view.wait_for_content();
+    // The order on the page counts, and not where the rules are from.
+    let layout = view.lay_out();
+    assert_eq!(layout.glyphs(&layout.runs[0])[0].x, 7.0);
+    assert_eq!(layout.lines[0].top, 16.0);
+    let expected = ["/", "/css/a.css", "/css/missing.css", "/css/not-css.css"];
+    assert_eq!(server.paths(), expected);
+    assert_eq!(view.page.title(), "http://127.0.0.1 — Test");
+    assert!(view.is_idle());
+}
+
+#[test]
+fn images_are_loaded_near_the_window() {
+    let page = format!(
+        "<style>* {{ margin: 0 }} img {{ display: block }}</style>\
+         <img src=a.webp><img src=a.webp><img src=broken.png alt=broken>\
+         <pre>{}</pre><img src=far.webp width=10 height=10>",
+        "x\n".repeat(300)
+    );
+    let server = files(&[
+        ("/", "text/html", page.as_bytes()),
+        ("/a.webp", "image/webp", IMAGE),
+        ("/far.webp", "image/webp", IMAGE),
+        ("/broken.png", "image/png", b"\x89PNG"),
+    ]);
+    let mut view = View::open(server.url("/"));
+    view.wait_for_content();
+    let layout = view.lay_out();
+    assert_eq!(layout.images.len(), 4);
+    view.page.update_images(&layout, 0.0, 600.0);
+    view.page.update_images(&layout, 0.0, 600.0);
+    let near = view.wait_for_images(3);
+    assert!(view.is_idle());
+    // The same image in two places is only loaded once.
+    assert_eq!(server.paths(), ["/", "/a.webp", "/broken.png"]);
+
+    let layout = view.lay_out();
+    // The broken one became text.
+    assert_eq!(layout.images.len(), 3);
+    assert_eq!(
+        (layout.images[0].width, layout.images[0].height),
+        (102.0, 70.0)
+    );
+    assert_eq!(layout.images[1].top, 70.0);
+    let far = layout.images[2];
+    view.page.update_images(&layout, far.top, 600.0);
+    assert_eq!(view.wait_for_images(1), [far.node]);
+    assert!(view.has_bitmap(far.node));
+    assert!(near.iter().all(|&node| !view.has_bitmap(node)));
+    // Its bitmap is as large as it is shown.
+    let content = view.page.content().unwrap();
+    let Some(Image::Loaded { size, bitmap }) = content.images.get(far.node) else {
+        panic!("it was loaded");
+    };
+    let bitmap = bitmap.as_ref().unwrap();
+    assert_eq!((*size, bitmap.width, bitmap.height), ((102, 70), 10, 10));
+
+    // Back at the top they are needed again.
+    view.page.update_images(&layout, 0.0, 600.0);
+    let again = view.wait_for_images(2);
+    assert!(again.iter().all(|&node| view.has_bitmap(node)));
+    assert!(!view.has_bitmap(far.node));
+}
+
+#[test]
+fn other_kinds_of_files_are_shown_too() {
+    let text = format!("<b>not bold</b>\n{}", "\u{e9}\n".repeat(5000));
+    let server = files(&[
+        ("/text", "text/plain", text.as_bytes()),
+        ("/image", "image/webp", IMAGE),
+        ("/program", "application/octet-stream", b"MZ"),
+        ("/old", "text/html", b"<title>\xE9&#x202E;</title><p>\xE9"),
+    ]);
+    let open = |path| {
+        let mut view = View::open(server.url(path));
+        view.wait_for_content();
+        view
+    };
+    assert!(open("/text").text().ends_with(&text));
+    let old = open("/old");
+    assert!(old.text().ends_with('\u{e9}'));
+    assert_eq!(old.page.title(), "http://127.0.0.1 — \u{e9}");
+    assert!(open("/missing").text().ends_with("gone"));
+    assert!(open("/program").text().contains("application/octet-stream"));
+    let mut view = open("/image");
+    assert_eq!(view.lay_out().images.len(), 1);
+
+    let mut view = View::open(Url::parse("http://127.0.0.1:1/<b>").unwrap());
+    view.wait_for_content();
+    assert!(view.text().contains("/%3Cb%3E"));
+}

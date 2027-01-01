@@ -17,10 +17,11 @@ Chromium.
 ## Mencoba
 
 Unduh binary untuk Windows, Linux, atau macOS dari
-[halaman rilis](https://github.com/batbut/batbut/releases), lalu buka berkas HTML
-di komputermu:
+[halaman rilis](https://github.com/batbut/batbut/releases), lalu buka situs web
+atau berkas di komputermu:
 
 ```
+batbut example.com
 batbut halaman.html
 ```
 
@@ -30,7 +31,13 @@ Atau jalankan dari kode sumber:
 cargo run -- tests/pages/styled.html
 ```
 
-Scroll dengan roda mouse, panah, Page Up/Down, spasi, Home, dan End.
+Scroll dengan roda mouse, panah, Page Up/Down, spasi, Home, dan End. Link belum
+bisa diklik (tahap 4).
+
+Berkas yang diunduh disimpan paling banyak 100 MB di cache, sehingga isinya juga
+menunjukkan situs yang pernah dibuka. Hapus foldernya kapan saja:
+`%LOCALAPPDATA%\batbut` di Windows, `~/Library/Caches/batbut` di macOS, dan
+`~/.cache/batbut` di Linux.
 
 Keamanannya belum lengkap: jangan dipakai untuk login atau perbankan sebelum
 tahap 7 selesai, karena belum ada sandbox.
@@ -41,8 +48,8 @@ tahap 7 selesai, karena belum ada sandbox.
 |---|---|---|---|
 | 1 | HTML lokal → DOM → layout blok → jendela | Judul dan paragraf tampil | Selesai (v0.1.0) |
 | 2 | Cascade CSS, box model, teks inline | Artikel sederhana tampil rapi | Selesai (v0.2.0) |
-| 3 | HTTP/HTTPS, gambar, cache | Bisa membuka `example.com` | Berikutnya |
-| 4 | Klik link, riwayat, form (scroll sudah jadi lebih dulu) | Bisa menjelajah antarhalaman | |
+| 3 | HTTP/HTTPS, gambar, cache | Bisa membuka `example.com` | Selesai (v0.3.0) |
+| 4 | Klik link, riwayat, form (scroll sudah jadi lebih dulu) | Bisa menjelajah antarhalaman | Berikutnya |
 | 5 | Flexbox, tabel, position, grid | Wikipedia terbaca baik | |
 | 6 | QuickJS, API DOM, event loop | Situs dengan JavaScript ringan berfungsi | |
 | 7 | Tab, proses terpisah, sandbox | Satu tab crash, yang lain tetap hidup | |
@@ -54,7 +61,7 @@ Setiap tahap harus menjaga kedua janji, ringan dan aman:
 |---|---|---|
 | 1 | Node DOM ringkas, CPU 0% saat diam | HTML rusak atau bersarang sangat dalam tidak membuat crash |
 | 2 | Style dipakai bersama, 8 byte per glyph | Ukuran font dibatasi, waktu pencocokan selector tidak bisa meledak |
-| 3 | Gambar di-decode sesuai ukuran tampil | TLS lewat `rustls`, sertifikat selalu diperiksa |
+| 3 | Gambar di-decode sesuai ukuran tampil, hanya di dekat layar; script tidak diunduh | TLS lewat `rustls`, sertifikat selalu diperiksa; situs tidak bisa menjangkau jaringan lokal; gambar jahat tidak bisa menghabiskan memori |
 | 4 | Hanya sampai sedikit di bawah layar yang dihitung, hanya yang terlihat yang digambar (sudah jadi) | Alamat asli situs selalu terlihat, peringatan saat form dikirim tanpa HTTPS |
 | 5 | Hanya bagian yang berubah yang dihitung ulang | Batas ukuran dan kedalaman layout |
 | 6 | QuickJS tanpa JIT, hemat memori | Batas memori dan waktu untuk setiap script |
@@ -64,11 +71,15 @@ Setiap tahap harus menjaga kedua janji, ringan dan aman:
 ## Yang sudah didukung
 
 - **HTML:** parsing HTML5 lengkap, termasuk yang tidak rapi, lewat `html5ever`.
-  Gambar, form, dan media belum tampil.
+  Form, video, dan iframe belum tampil.
+- **Jaringan:** HTTP/1.1 dan HTTPS dengan gzip, redirect, cache di disk (RFC 9111),
+  dan berbagai encoding teks. Tanpa cookie, Referer, dan proxy.
+- **Gambar:** JPEG, PNG, GIF, dan WebP (frame pertama saja untuk animasi). Belum
+  ada SVG, AVIF, `srcset`, dan gambar latar.
 - **Selector:** tag, kelas, id, atribut, semua kombinator, `:nth-child()` dan
   sejenisnya, `:is()`, `:where()`, `:not()`.
-- **CSS:** warna, latar, font, `line-height`, `text-align`, `text-decoration`,
+- **CSS:** dari `<style>`, atribut `style`, dan `<link>`, tanpa `@import`: warna, latar, font, `line-height`, `text-align`, `text-decoration`,
   `white-space`, `list-style`, `margin`, `padding`, `border`, `width`,
-  `max-width`, `box-sizing`, dan `display` untuk blok, inline, dan daftar.
+  `max-width`, `box-sizing`, ukuran dan `vertical-align` gambar, dan `display` untuk blok, inline, dan daftar.
 - **Belum:** `@media`, `var()`, `calc()`, `float`, `::before`/`::after`,
-  `border-radius`, gambar latar, dan padding atau border pada elemen inline.
+  `border-radius`, satuan `vh`/`vw`, dan padding atau border pada elemen inline.

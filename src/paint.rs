@@ -3,9 +3,10 @@
 use cosmic_text::{Color, SwashCache};
 
 use crate::fonts::Fonts;
-use crate::layout::{Layout, Rect};
+use crate::images::{Bitmap, Image, Images};
+use crate::layout::{ImageBox, Layout, Rect};
 
-const WHITE: u32 = 0x00FF_FFFF;
+pub(crate) const WHITE: u32 = 0x00FF_FFFF;
 
 /// In CSS pixels.
 const SCROLLBAR_WIDTH: f32 = 6.0;
@@ -20,6 +21,7 @@ const MAX_GLYPH_IMAGES: usize = 4096;
 /// `pixels`: rows of `width` pixels, each `0x00RRGGBB`.
 pub fn paint(
     layout: &Layout,
+    images: &Images,
     fonts: &mut Fonts,
     glyph_images: &mut SwashCache,
     pixels: &mut [u32],
@@ -46,6 +48,17 @@ pub fn paint(
     let width = width as usize;
     let height = pixels.len() / width;
     let (top, bottom) = (scroll as f32, scroll as f32 + height as f32);
+    for place in &layout.images {
+        if place.top < bottom
+            && place.top + place.height > top
+            && let Some(Image::Loaded {
+                bitmap: Some(bitmap),
+                ..
+            }) = images.get(place.node)
+        {
+            draw(pixels, width, place, scroll, bitmap);
+        }
+    }
     for run in layout.runs.iter().filter(|r| r.is_between(top, bottom)) {
         for &glyph in layout.glyphs(run) {
             let (key, left, baseline) = run.image(glyph);
@@ -101,6 +114,95 @@ fn fill(pixels: &mut [u32], width: u32, rect: &Rect) {
             }
         }
     }
+}
+
+/// Draws `bitmap`, stretched to the size of `place` if it has another.
+fn draw(pixels: &mut [u32], width: usize, place: &ImageBox, scroll: i32, bitmap: &Bitmap) {
+    let left = place.left.round() as i32;
+    let top = place.top.round() as i32 - scroll;
+    // At least one pixel, so that no division below is by zero.
+    let columns = (place.width.round() as i32).max(1);
+    let rows = (place.height.round() as i32).max(1);
+    if bitmap.width == 0 || bitmap.height == 0 {
+        return;
+    }
+    let is_same_size = (bitmap.width, bitmap.height) == (columns as u32, rows as u32);
+
+    let height = (pixels.len() / width) as i32;
+    let visible = left.max(0)..left.saturating_add(columns).min(width as i32);
+    if visible.is_empty() {
+        return;
+    }
+    for y in top.max(0)..top.saturating_add(rows).min(height) {
+        let start = y as usize * width;
+        let target = &mut pixels[start + visible.start as usize..start + visible.end as usize];
+        if is_same_size {
+            let start = (y - top) as usize * bitmap.width as usize;
+            let source = &bitmap.pixels[start + (visible.start - left) as usize..];
+            if bitmap.opaque {
+                for (pixel, source) in target.iter_mut().zip(source) {
+                    *pixel = source & 0x00FF_FFFF;
+                }
+            } else {
+                for (pixel, &source) in target.iter_mut().zip(source) {
+                    *pixel = over(*pixel, source);
+                }
+            }
+        } else {
+            let y = Sample::new(y - top, rows, bitmap.height);
+            for (x, pixel) in visible.clone().zip(target) {
+                let x = Sample::new(x - left, columns, bitmap.width);
+                *pixel = over(*pixel, bitmap.sample(x, y));
+            }
+        }
+    }
+}
+
+/// Two neighboring source pixels, and how much of the second one to use.
+#[derive(Clone, Copy)]
+struct Sample {
+    first: u32,
+    second: u32,
+    /// Out of 256.
+    part: u32,
+}
+
+impl Sample {
+    /// For pixel `position` out of `size`, from a source of `source_size` pixels.
+    fn new(position: i32, size: i32, source_size: u32) -> Self {
+        // Pixel centers lie on top of each other.
+        let center = (i64::from(position) * 2 + 1) * i64::from(source_size) * 128;
+        let position = (center / i64::from(size) - 128).max(0) as u32;
+        let first = (position / 256).min(source_size - 1);
+        Self {
+            first,
+            second: (first + 1).min(source_size - 1),
+            part: position % 256,
+        }
+    }
+}
+
+impl Bitmap {
+    fn sample(&self, x: Sample, y: Sample) -> u32 {
+        let pixel = |x, y| self.pixels[y as usize * self.width as usize + x as usize];
+        let row = |y| mix(pixel(x.first, y), pixel(x.second, y), x.part);
+        mix(row(y.first), row(y.second), y.part)
+    }
+}
+
+/// Two channels at a time: `part` out of 256 of `b`, the rest of `a`.
+fn mix(a: u32, b: u32, part: u32) -> u32 {
+    let channels = |shift: u32| {
+        let (a, b) = ((a >> shift) & 0x00FF_00FF, (b >> shift) & 0x00FF_00FF);
+        ((a * (256 - part) + b * part + 0x0080_0080) >> 8) & 0x00FF_00FF
+    };
+    channels(0) | channels(8) << 8
+}
+
+/// Puts a color that is multiplied by its alpha on top of an opaque one.
+fn over(below: u32, above: u32) -> u32 {
+    let rest = 256 - (above >> 24) - (above >> 31);
+    (above & 0x00FF_FFFF) + (mix(0, below, rest) & 0x00FF_FFFF)
 }
 
 /// Glyph images only know how much of a pixel they cover.

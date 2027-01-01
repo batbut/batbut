@@ -14,11 +14,15 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
-use crate::dom::Dom;
+use url::Url;
+
+use crate::dom::NodeId;
 use crate::fonts::Fonts;
-use crate::layout::Layout;
+use crate::layout::{Anchor, Layout};
+use crate::loader::{Event, Loader};
+use crate::net::Client;
+use crate::page::{Change, Page};
 use crate::paint;
-use crate::style::Styles;
 
 type Surface = softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -32,13 +36,19 @@ const PAGE_STEP: f64 = 0.9;
 /// is visible, so that the scrollbar knows early that there is more.
 const LAYOUT_DISTANCE: f32 = 2.0;
 
-/// Opens a window for `dom` and returns once it is closed.
-pub fn open(dom: Dom) -> Result<()> {
-    let event_loop = EventLoop::new()?;
+/// Opens a window with the page at `url` and returns once it is closed.
+pub fn open(url: Url, client: Client) -> Result<()> {
+    let event_loop = EventLoop::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let loader = Loader::new(client, move |event| {
+        // Fails once the window is closed, when nobody wants to know anymore.
+        let _ = proxy.send_event(event);
+    });
+    // The server can already get to work while the fonts are looked up.
+    let page = Page::open(url, loader);
     let fonts = Fonts::installed().ok_or("no fonts are installed")?;
     let mut app = App {
-        styles: Styles::new(&dom, &fonts),
-        dom,
+        page,
         fonts,
         view: None,
         error: None,
@@ -48,8 +58,7 @@ pub fn open(dom: Dom) -> Result<()> {
 }
 
 struct App {
-    dom: Dom,
-    styles: Styles,
+    page: Page,
     fonts: Fonts,
     view: Option<View>,
     /// Why the event loop was stopped, if something went wrong.
@@ -66,12 +75,14 @@ struct View {
     glyph_images: SwashCache,
     /// Distance from the top of the page in device pixels.
     scroll: f64,
+    /// What was at the top of the window, and the value of `scroll` then, if the
+    /// layout has changed since.
+    anchor: Option<(Anchor, f64)>,
     modifiers: ModifiersState,
 }
 
 impl View {
-    fn new(event_loop: &ActiveEventLoop, dom: &Dom) -> Result<Self> {
-        let title = dom.title().unwrap_or_else(|| "batbut".into());
+    fn new(event_loop: &ActiveEventLoop, title: String) -> Result<Self> {
         let attributes = Window::default_attributes().with_title(title);
         Ok(Self {
             window: Rc::new(event_loop.create_window(attributes)?),
@@ -80,11 +91,12 @@ impl View {
             layout: None,
             glyph_images: SwashCache::new(),
             scroll: 0.0,
+            anchor: None,
             modifiers: ModifiersState::empty(),
         })
     }
 
-    fn draw(&mut self, dom: &Dom, styles: &Styles, fonts: &mut Fonts) -> Result<()> {
+    fn draw(&mut self, page: &mut Page, fonts: &mut Fonts) -> Result<()> {
         let size = self.window.inner_size();
         let (Some(width), Some(height)) =
             (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
@@ -92,51 +104,91 @@ impl View {
             return Ok(()); // Minimized.
         };
 
-        let scale = self.window.scale_factor();
-        let mut layout = match self.layout.take() {
-            Some(current) if (current.0, current.1) == (size.width, scale) => current.2,
-            old => {
-                let mut layout = Layout::new(dom, styles, size.width, scale as f32);
-                if let Some((_, old_scale, old)) = old {
-                    if old_scale != scale {
-                        // Every glyph has a new size, so the old images are useless.
-                        self.glyph_images = SwashCache::new();
-                    }
-                    let anchor = old.anchor(self.scroll as f32);
-                    drop(old);
-                    self.scroll = layout.find(dom, styles, fonts, anchor).into();
-                }
-                layout
-            }
-        };
-        let window_height = f64::from(size.height);
-        let bottom = self.scroll as f32 + LAYOUT_DISTANCE * size.height as f32;
-        layout.extend_to(dom, styles, fonts, bottom);
-        // At least this much is laid out now, unless the page ends earlier.
-        let max_scroll = (f64::from(layout.height) - window_height).max(0.0);
-        self.scroll = self.scroll.clamp(0.0, max_scroll);
-        let scroll = self.scroll.round() as u32;
-
         let surface = match &mut self.surface {
             Some(surface) => surface,
             none => none.insert(Surface::new(&self.context, self.window.clone())?),
         };
         surface.resize(width, height)?;
         let mut pixels = surface.buffer_mut()?;
+        let Some(content) = page.content() else {
+            pixels.fill(paint::WHITE);
+            pixels.present()?;
+            return Ok(());
+        };
+
+        let scale = self.window.scale_factor();
+        let mut layout = match self.layout.take() {
+            Some(current) if (current.0, current.1) == (size.width, scale) => current.2,
+            old => {
+                if let Some((_, old_scale, old)) = old {
+                    if old_scale != scale {
+                        // Every glyph has a new size, so the old images are useless.
+                        self.glyph_images = SwashCache::new();
+                    }
+                    self.anchor
+                        .get_or_insert_with(|| (old.anchor(self.scroll as f32), self.scroll));
+                }
+                Layout::new(content, size.width, scale as f32)
+            }
+        };
+        if let Some((anchor, scroll)) = self.anchor.take() {
+            let moved = self.scroll - scroll;
+            self.scroll = f64::from(layout.find(content, fonts, anchor)) + moved;
+        }
+        let window_height = f64::from(size.height);
+        let bottom = self.scroll as f32 + LAYOUT_DISTANCE * size.height as f32;
+        layout.extend_to(content, fonts, bottom);
+        // At least this much is laid out now, unless the page ends earlier.
+        let max_scroll = (f64::from(layout.height) - window_height).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, max_scroll);
+        let scroll = self.scroll.round() as u32;
+
         paint::paint(
             &layout,
+            content.images,
             fonts,
             &mut self.glyph_images,
             &mut pixels,
             size.width,
             scroll,
         );
-        let page_height = layout.estimated_height(dom);
+        let page_height = layout.estimated_height(content.dom);
         paint::paint_scrollbar(&mut pixels, size.width, scroll, page_height, scale as f32);
         self.window.pre_present_notify();
         pixels.present()?;
+        page.update_images(&layout, scroll as f32, size.height as f32);
         self.layout = Some((size.width, scale, layout));
         Ok(())
+    }
+
+    fn show(&mut self, title: &str) {
+        self.window.set_title(title);
+        self.layout = None;
+        self.anchor = None;
+        self.scroll = 0.0;
+        self.window.request_redraw();
+    }
+
+    /// Makes room for images that were loaded, without moving what is visible.
+    fn update_images(&mut self, nodes: &[NodeId]) {
+        let Some((_, _, layout)) = &mut self.layout else {
+            return;
+        };
+        let (top, height) = (self.scroll as f32, self.window.inner_size().height as f32);
+        let mut is_visible = false;
+        for image in &layout.images {
+            is_visible |= image.top < top + height
+                && image.top + image.height > top
+                && nodes.contains(&image.node);
+        }
+        let anchor = (layout.anchor(top), self.scroll);
+        let has_moved = nodes.iter().filter(|&&node| layout.rewind(node)).count() > 0;
+        if has_moved {
+            self.anchor.get_or_insert(anchor);
+        }
+        if has_moved || is_visible {
+            self.window.request_redraw();
+        }
     }
 
     fn resized(&mut self, width: u32, height: u32) {
@@ -191,10 +243,10 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.view.is_none() {
-            match View::new(event_loop, &self.dom) {
+            match View::new(event_loop, self.page.title()) {
                 Ok(view) => self.view = Some(view),
                 Err(error) => self.fail(event_loop, error),
             }
@@ -205,16 +257,31 @@ impl ApplicationHandler for App {
         let Some(view) = &mut self.view else { return };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => view.resized(size.width, size.height),
+            WindowEvent::Resized(size) => {
+                view.resized(size.width, size.height);
+                if view.surface.is_none() {
+                    self.page.forget_images();
+                }
+            }
             WindowEvent::ModifiersChanged(modifiers) => view.modifiers = modifiers.state(),
             WindowEvent::MouseWheel { delta, .. } => view.wheel(delta),
             WindowEvent::KeyboardInput { event, .. } => view.key(&event),
             WindowEvent::RedrawRequested => {
-                if let Err(error) = view.draw(&self.dom, &self.styles, &mut self.fonts) {
+                if let Err(error) = view.draw(&mut self.page, &mut self.fonts) {
                     self.fail(event_loop, error);
                 }
             }
             _ => {}
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
+        let change = self.page.handle(event, &self.fonts);
+        let Some(view) = &mut self.view else { return };
+        match change {
+            Change::Nothing => {}
+            Change::Content => view.show(&self.page.title()),
+            Change::Images(nodes) => view.update_images(&nodes),
         }
     }
 }

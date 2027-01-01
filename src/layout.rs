@@ -13,16 +13,38 @@ use cosmic_text::{
     Align, Attrs, Buffer, CacheKey, CacheKeyFlags, Color, Family, LayoutGlyph, Metrics, Shaping,
     Weight, Wrap, fontdb,
 };
-use html5ever::local_name;
+use html5ever::{LocalName, local_name};
 
-use crate::css::{Display, FontFamily, ListStyle, Side, TextAlign, TextDecoration};
+use crate::css::{self, Display, FontFamily, ListStyle, Side, TextAlign, TextDecoration};
 use crate::dom::{Dom, Element, NodeData, NodeId};
 use crate::fonts::Fonts;
-use crate::style::{Length, Style, Styles};
+use crate::images::{self, Image, Images, Sizing};
+use crate::style::{self, ImageAlign, Length, Style, Styles};
 
 /// Text that keeps its line breaks is laid out in pieces of about this many
 /// bytes, because shaping results take a hundred times the memory of the text.
 const MAX_PIECE: usize = 4096;
+/// Other paragraphs longer than this also continue in a new one, at a space if
+/// there is one.
+const MAX_PARAGRAPH: usize = 64 << 10;
+/// Number of characters other than ASCII in a row. The text library takes time
+/// by the square of this if the first font lacks them.
+const MAX_WORD: usize = 1000;
+const ZERO_WIDTH_SPACE: char = '\u{200B}';
+
+/// Stands in for an image between text. This is what Unicode has it for.
+const IMAGE: char = '\u{FFFC}';
+/// Font size of [`IMAGE`]: too small to see, because the space for the image is
+/// added as letter spacing.
+const IMAGE_FONT_SIZE: f32 = 0.01;
+
+/// Everything that determines what a page looks like, apart from the window.
+#[derive(Clone, Copy)]
+pub struct Content<'a> {
+    pub dom: &'a Dom,
+    pub styles: &'a Styles,
+    pub images: &'a Images,
+}
 
 /// A document laid out from the top down to some point, in device pixels. Only
 /// what painting needs is kept; the much larger shaping results are dropped
@@ -39,9 +61,23 @@ pub struct Layout {
     pub lines: Vec<Line>,
     pub runs: Vec<Run>,
     glyphs: Vec<Glyph>,
+    pub images: Vec<ImageBox>,
     /// Where each paragraph starts. The first one is the top of the page.
     paragraphs: Vec<f32>,
     position: Position,
+    /// Where to continue from when the size of an image becomes known.
+    checkpoints: Vec<Checkpoint>,
+}
+
+/// The place of an image on the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageBox {
+    pub node: NodeId,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub sizing: Sizing,
 }
 
 /// A place on the page that does not depend on its width.
@@ -76,7 +112,7 @@ pub struct Run {
     size: f32,
     weight: Weight,
     flags: CacheKeyFlags,
-    baseline: f32,
+    pub baseline: f32,
     glyphs: Range<u32>,
 }
 
@@ -120,28 +156,30 @@ impl Run {
     }
 }
 
-/// Lays out all of `dom` for a viewport of `width` device pixels, with `scale`
-/// device pixels per CSS pixel.
-pub fn layout(dom: &Dom, styles: &Styles, fonts: &mut Fonts, width: u32, scale: f32) -> Layout {
-    let mut layout = Layout::new(dom, styles, width, scale);
-    layout.extend_to(dom, styles, fonts, f32::INFINITY);
+/// Lays out all of `content` for a viewport of `width` device pixels, with
+/// `scale` device pixels per CSS pixel.
+pub fn layout(content: Content, fonts: &mut Fonts, width: u32, scale: f32) -> Layout {
+    let mut layout = Layout::new(content, width, scale);
+    layout.extend_to(content, fonts, f32::INFINITY);
     layout
 }
 
 impl Layout {
     /// A layout that still has to be extended to show anything.
-    pub fn new(dom: &Dom, styles: &Styles, width: u32, scale: f32) -> Self {
-        let canvas = canvas(dom, styles);
+    pub fn new(content: Content, width: u32, scale: f32) -> Self {
+        let canvas = canvas(content.dom, content.styles);
         Self {
             height: 0.0,
             background: canvas.map_or(Color::rgba(0, 0, 0, 0), |node| {
-                styles.get(node).background_color
+                content.styles.get(node).background_color
             }),
             rects: Vec::new(),
             lines: Vec::new(),
             runs: Vec::new(),
             glyphs: Vec::new(),
+            images: Vec::new(),
             paragraphs: vec![0.0],
+            checkpoints: Vec::new(),
             position: Position {
                 next: Some(Dom::DOCUMENT),
                 scale,
@@ -159,20 +197,42 @@ impl Layout {
                 text: String::new(),
                 spans: Vec::new(),
                 pending_space: false,
+                word: 0,
                 margin: Margin::default(),
             },
         }
     }
 
-    /// Lays out everything above `bottom`, unless that is already done. `dom` and
-    /// `styles` must be the same every time.
-    pub fn extend_to(&mut self, dom: &Dom, styles: &Styles, fonts: &mut Fonts, bottom: f32) {
-        self.extend_while(dom, styles, fonts, |layout| layout.height < bottom);
+    /// Lays out everything above `bottom`, unless that is already done. `content`
+    /// must stay the same, except for images: see [`Self::rewind`].
+    pub fn extend_to(&mut self, content: Content, fonts: &mut Fonts, bottom: f32) {
+        self.extend_while(content, fonts, |layout| layout.height < bottom);
+    }
+
+    /// Goes back to before the image at `node`, because more is known about it
+    /// now. Returns whether that was needed: it may not have been reached yet, or
+    /// have its final size already.
+    pub fn rewind(&mut self, node: NodeId) -> bool {
+        let is_before = |checkpoint: &Checkpoint| checkpoint.image == node;
+        let Some(index) = self.checkpoints.iter().position(is_before) else {
+            return false;
+        };
+        self.checkpoints.truncate(index + 1);
+        let checkpoint = self.checkpoints.pop().expect("it was just found");
+        self.height = checkpoint.height;
+        self.rects.truncate(checkpoint.rects);
+        self.lines.truncate(checkpoint.lines);
+        self.runs.truncate(checkpoint.runs);
+        self.glyphs.truncate(checkpoint.glyphs);
+        self.images.truncate(checkpoint.images);
+        self.paragraphs.truncate(checkpoint.paragraphs);
+        self.position = checkpoint.position;
+        true
     }
 
     /// Returns where `anchor` is, after laying out everything above it.
-    pub fn find(&mut self, dom: &Dom, styles: &Styles, fonts: &mut Fonts, anchor: Anchor) -> f32 {
-        self.extend_while(dom, styles, fonts, |layout| {
+    pub fn find(&mut self, content: Content, fonts: &mut Fonts, anchor: Anchor) -> f32 {
+        self.extend_while(content, fonts, |layout| {
             layout.paragraphs.len() <= anchor.paragraph + 1
         });
         let paragraph = self.paragraph(anchor.paragraph);
@@ -213,8 +273,7 @@ impl Layout {
 
     fn extend_while(
         &mut self,
-        dom: &Dom,
-        styles: &Styles,
+        content: Content,
         fonts: &mut Fonts,
         wanted: impl Fn(&Self) -> bool,
     ) {
@@ -222,8 +281,9 @@ impl Layout {
             return;
         }
         let mut flow = Flow {
-            dom,
-            styles,
+            dom: content.dom,
+            styles: content.styles,
+            images: content.images,
             fonts,
             buffer: Buffer::new_empty(Metrics::new(1.0, 1.0)),
             layout: self,
@@ -241,6 +301,7 @@ impl Layout {
             self.lines.shrink_to_fit();
             self.runs.shrink_to_fit();
             self.glyphs.shrink_to_fit();
+            self.images.shrink_to_fit();
             self.paragraphs.shrink_to_fit();
         }
     }
@@ -271,13 +332,28 @@ fn canvas(dom: &Dom, styles: &Styles) -> Option<NodeId> {
 struct Flow<'a> {
     dom: &'a Dom,
     styles: &'a Styles,
+    images: &'a Images,
     fonts: &'a mut Fonts,
     buffer: Buffer,
     layout: &'a mut Layout,
 }
 
-/// How far layout got, and what it needs to continue.
+/// How far layout was just before an image, by length of each list.
 #[derive(Debug)]
+struct Checkpoint {
+    image: NodeId,
+    height: f32,
+    rects: usize,
+    lines: usize,
+    runs: usize,
+    glyphs: usize,
+    images: usize,
+    paragraphs: usize,
+    position: Position,
+}
+
+/// How far layout got, and what it needs to continue.
+#[derive(Clone, Debug)]
 struct Position {
     /// `None` once everything is laid out.
     next: Option<NodeId>,
@@ -290,11 +366,13 @@ struct Position {
     spans: Vec<Span>,
     /// Whether `text` ends with a space that goes away at the end of a line.
     pending_space: bool,
+    /// Number of characters other than ASCII since the last space.
+    word: usize,
     /// Space owed before the next content.
     margin: Margin,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Block {
     node: NodeId,
     /// Left edge and width including padding and border.
@@ -314,17 +392,28 @@ struct Block {
 }
 
 /// Part of a paragraph in one style. It starts where the one before it ends.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Span {
     end: usize,
     /// An element with the style of this text.
     element: NodeId,
     /// Background of the inline elements around the text.
     background: Option<Color>,
+    /// Set if this is not text but an image.
+    image: Option<InlineImage>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InlineImage {
+    sizing: Sizing,
+    width: f32,
+    height: f32,
+    /// In the order of [`Side::ALL`].
+    margin: [f32; 4],
 }
 
 /// Margins that touch overlap instead of adding up.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Margin {
     positive: f32,
     negative: f32,
@@ -379,7 +468,8 @@ impl<'a> Flow<'a> {
             NodeData::Document => return true,
             NodeData::Comment => return false,
             NodeData::Text(text) => {
-                self.push_text(node, text);
+                let parent = self.dom.node(node).parent;
+                self.push_text(parent.expect("text has a parent"), text);
                 return false;
             }
             NodeData::Element(element) => element,
@@ -390,17 +480,96 @@ impl<'a> Flow<'a> {
             self.end_span(node);
             return false;
         }
+        if style.display != Display::None && element.name.local == local_name!("img") {
+            self.open_image(node, element, style);
+            return false;
+        }
         match style.display {
             Display::None => false,
             Display::Inline => true,
             Display::Block | Display::ListItem => {
-                self.open_block(node, element, style);
+                self.open_block(node, element, style, None);
                 true
             }
         }
     }
 
-    fn open_block(&mut self, node: NodeId, element: &Element, style: &'a Style) {
+    fn open_image(&mut self, node: NodeId, element: &Element, style: &Style) {
+        let is_tiny = |name: &LocalName| {
+            let side = element.attribute(name).and_then(style::dimension);
+            matches!(side, Some(css::Length::Px(..=1.0)))
+        };
+        if is_tiny(&local_name!("width")) && is_tiny(&local_name!("height")) {
+            return; // Only there to see who reads the page.
+        }
+
+        let is_block = style.display != Display::Inline;
+        if images::source(self.dom, node).is_none()
+            || matches!(self.images.get(node), Some(Image::Failed))
+        {
+            if is_block {
+                self.open_block(node, element, style, None);
+            }
+            let text = element.attribute(&local_name!("alt")).unwrap_or_default();
+            self.push_text(node, text);
+            return;
+        }
+
+        let available = self.block().width;
+        let sizing = sizing(element, style, available, self.layout.position.scale);
+        let size = self.images.size(node);
+        if size.is_none() && sizing.needs_image() {
+            self.add_checkpoint(node);
+        }
+        let (width, height) = sizing.fit(size);
+        if is_block {
+            self.open_block(node, element, style, Some(width));
+            let top = self.commit_margin();
+            let left = self.block().x;
+            self.layout.paragraphs.push(top);
+            self.layout.images.push(ImageBox {
+                node,
+                left,
+                top,
+                width,
+                height,
+                sizing,
+            });
+            self.layout.height += height;
+        } else {
+            let scale = self.layout.position.scale;
+            let image = InlineImage {
+                sizing,
+                width,
+                height,
+                margin: style.margin.map(|margin| match margin {
+                    Some(Length::Px(px)) => px * scale,
+                    Some(Length::Percent(part)) => part * available,
+                    None => 0.0,
+                }),
+            };
+            self.push_image(node, image);
+        }
+    }
+
+    fn add_checkpoint(&mut self, image: NodeId) {
+        let layout = &mut *self.layout;
+        layout.checkpoints.push(Checkpoint {
+            image,
+            height: layout.height,
+            rects: layout.rects.len(),
+            lines: layout.lines.len(),
+            runs: layout.runs.len(),
+            glyphs: layout.glyphs.len(),
+            images: layout.images.len(),
+            paragraphs: layout.paragraphs.len(),
+            position: layout.position.clone(),
+        });
+    }
+
+    /// Starts a block. `width` is that of its content if something other than CSS
+    /// decides on it.
+    fn open_block(&mut self, node: NodeId, element: &Element, style: &Style, width: Option<f32>) {
         self.finish_paragraph();
 
         let scale = self.layout.position.scale;
@@ -425,8 +594,10 @@ impl<'a> Flow<'a> {
                 width
             }
         };
-        let mut width = style.width.map(content_width);
+        let is_sized = width.is_some();
+        let mut width = width.or(style.width.map(content_width));
         if let Some(max) = style.max_width.map(content_width)
+            && !is_sized
             && width.unwrap_or(available) > max
         {
             width = Some(max);
@@ -532,7 +703,7 @@ impl<'a> Flow<'a> {
     }
 
     /// The background and borders that `node` has, as the side they are on.
-    fn decorations(&self, node: NodeId, style: &'a Style) -> impl Iterator<Item = Option<Side>> {
+    fn decorations(&self, node: NodeId, style: &Style) -> impl Iterator<Item = Option<Side>> {
         let background = (style.background_color.a() > 0
             && self.layout.position.canvas != Some(node))
         .then_some(None);
@@ -586,19 +757,34 @@ impl<'a> Flow<'a> {
         self.layout.height
     }
 
-    fn push_text(&mut self, node: NodeId, text: &str) {
-        let parent = self.dom.node(node).parent.expect("text has a parent");
-        let style = self.styles.get(parent);
+    /// Adds text that is directly in `element`.
+    fn push_text(&mut self, element: NodeId, text: &str) {
+        let style = self.styles.get(element);
         if style.font_size == 0.0 {
             return;
         }
 
         for c in text.chars() {
             let position = &mut self.layout.position;
+            let length = position.text.len();
+            if length > 2 * MAX_PARAGRAPH || (length > MAX_PARAGRAPH && position.pending_space) {
+                self.end_span(element);
+                self.finish_paragraph();
+            }
+            let position = &mut self.layout.position;
+            position.word = if c.is_whitespace() {
+                0
+            } else {
+                position.word + usize::from(!c.is_ascii())
+            };
+            if position.word > MAX_WORD {
+                position.text.push(ZERO_WIDTH_SPACE);
+                position.word = 0;
+            }
             if c == '\n' && style.white_space.keeps_newlines() {
                 self.push_newline();
                 if self.layout.position.text.len() > MAX_PIECE {
-                    self.end_span(parent);
+                    self.end_span(element);
                     self.lay_out_paragraph();
                 }
             } else if c.is_ascii_whitespace() && style.white_space.collapses_spaces() {
@@ -612,7 +798,7 @@ impl<'a> Flow<'a> {
                 position.pending_space = false;
             }
         }
-        self.end_span(parent);
+        self.end_span(element);
     }
 
     fn push_newline(&mut self) {
@@ -621,6 +807,18 @@ impl<'a> Flow<'a> {
             position.text.pop();
         }
         position.text.push('\n');
+    }
+
+    fn push_image(&mut self, element: NodeId, image: InlineImage) {
+        let position = &mut self.layout.position;
+        position.text.push(IMAGE);
+        position.pending_space = false;
+        position.spans.push(Span {
+            end: position.text.len(),
+            element,
+            background: None,
+            image: Some(image),
+        });
     }
 
     /// Marks the text since the previous span as being directly in `element`.
@@ -644,7 +842,8 @@ impl<'a> Flow<'a> {
         let style = self.styles.get(element);
         match spans.last_mut() {
             Some(last)
-                if std::ptr::eq(self.styles.get(last.element), style)
+                if last.image.is_none()
+                    && std::ptr::eq(self.styles.get(last.element), style)
                     && last.background == background =>
             {
                 last.end = end;
@@ -653,6 +852,7 @@ impl<'a> Flow<'a> {
                 end,
                 element,
                 background,
+                image: None,
             }),
         }
     }
@@ -723,6 +923,7 @@ impl<'a> Flow<'a> {
                 end: marker.len(),
                 element,
                 background: None,
+                image: None,
             }];
             let mut buffer = Buffer::new_empty(metrics(style, scale));
             shape(
@@ -771,6 +972,9 @@ fn shape(
     for span in spans {
         fonts.prepare(&styles.get(span.element).font_family);
     }
+    if spans.iter().any(|span| span.image.is_some()) {
+        fonts.prepare(&FontFamily::Serif);
+    }
     loop {
         let mut start = 0;
         let rich_text = spans.iter().enumerate().map(|(i, span)| {
@@ -778,8 +982,11 @@ fn shape(
             let end = span.end.min(text.len());
             let text = &text[start.min(end)..end];
             start = end;
-            let style = styles.get(span.element);
-            (text, attributes(style, scale).metadata(i))
+            let attributes = match &span.image {
+                Some(image) => image_attributes(image),
+                None => attributes(styles.get(span.element), scale),
+            };
+            (text, attributes.metadata(i))
         });
         buffer.set_rich_text(
             rich_text,
@@ -791,7 +998,9 @@ fn shape(
 
         // Glyph 0 is the box that fonts show for characters they lack.
         let missing = buffer.layout_runs().flat_map(|line| {
-            let missing = line.glyphs.iter().filter(|glyph| glyph.glyph_id == 0);
+            let is_missing =
+                |glyph: &&LayoutGlyph| glyph.glyph_id == 0 && spans[glyph.metadata].image.is_none();
+            let missing = line.glyphs.iter().filter(is_missing);
             missing.flat_map(move |glyph| line.text[glyph.start..glyph.end].chars())
         });
         if !fonts.add_fallbacks(missing) {
@@ -811,11 +1020,44 @@ impl Layout {
         top: f32,
         scale: f32,
     ) {
+        // Lines with images in them are higher than the text library thinks.
+        let mut top = top;
         for line in buffer.layout_runs() {
             let first_run = self.runs.len();
+            let images = line.glyphs.iter().filter_map(|glyph| {
+                let span = &spans[glyph.metadata];
+                Some((glyph, span.element, span.image.as_ref()?))
+            });
+            let text_above = line.line_y - line.line_top;
+            let text_below = line.line_height - text_above;
+            let (mut above, mut below) = (text_above, text_below);
+            for (_, element, image) in images.clone() {
+                let style = styles.get(element);
+                let extent = image.extent(style, scale, text_above, text_below);
+                above = above.max(extent.0);
+                below = below.max(extent.1);
+            }
+            top += above - text_above;
+
             let baseline = top + line.line_y;
+            for (glyph, element, image) in images {
+                let style = styles.get(element);
+                let (above, _) = image.extent(style, scale, text_above, text_below);
+                self.images.push(ImageBox {
+                    node: element,
+                    left: x + glyph.x + image.margin[Side::Left as usize],
+                    top: baseline - above + image.margin[Side::Top as usize],
+                    width: image.width,
+                    height: image.height,
+                    sizing: image.sizing,
+                });
+            }
+
             for glyphs in line.glyphs.chunk_by(|a, b| a.metadata == b.metadata) {
                 let span = &spans[glyphs[0].metadata];
+                if span.image.is_some() {
+                    continue;
+                }
                 let style = styles.get(span.element);
                 let baseline = baseline - style.raise * scale;
                 let ends_line = glyphs.as_ptr_range().end == line.glyphs.as_ptr_range().end;
@@ -826,10 +1068,11 @@ impl Layout {
                 }
             }
             self.lines.push(Line {
-                top: top + line.line_top,
+                top: baseline - above,
                 runs: first_run as u32..self.runs.len() as u32,
             });
-            self.height = top + line.line_top + line.line_height;
+            self.height = baseline + below;
+            top += below - text_below;
         }
     }
 
@@ -918,6 +1161,23 @@ impl Layout {
     }
 }
 
+impl InlineImage {
+    /// How far the image with its margins goes above and below the baseline, in
+    /// a line where text goes `text_above` and `text_below` it.
+    fn extent(&self, style: &Style, scale: f32, text_above: f32, text_below: f32) -> (f32, f32) {
+        let [margin_top, _, margin_bottom, _] = self.margin;
+        let height = margin_top + self.height + margin_bottom;
+        let above = match style.image_align {
+            ImageAlign::Baseline => height + style.raise * scale,
+            // Lowercase letters are about half an em high.
+            ImageAlign::Middle => height / 2.0 + 0.25 * style.font_size * scale,
+            ImageAlign::Top => text_above,
+            ImageAlign::Bottom => height - text_below,
+        };
+        (above, height - above)
+    }
+}
+
 impl Run {
     fn continues_with(&self, next: &Self) -> bool {
         self.color == next.color
@@ -926,6 +1186,36 @@ impl Run {
             && self.weight == next.weight
             && self.flags == next.flags
             && self.baseline == next.baseline
+    }
+}
+
+/// What decides the size of an image, inside a block that is `available` wide.
+fn sizing(element: &Element, style: &Style, available: f32, scale: f32) -> Sizing {
+    let horizontal = |length| match length {
+        Length::Px(px) => px * scale,
+        Length::Percent(part) => part * available,
+    };
+    // Percentages are of the height of the block, which depends on the image.
+    let vertical = |length| match length {
+        Length::Px(px) => Some(px * scale),
+        Length::Percent(_) => None,
+    };
+    let pixels = |attribute: &str| match style::dimension(attribute)? {
+        css::Length::Px(px) => Some(px),
+        _ => None,
+    };
+    let width = element.attribute(&local_name!("width")).and_then(pixels);
+    let height = element.attribute(&local_name!("height")).and_then(pixels);
+    Sizing {
+        width: style.width.map(horizontal),
+        height: style.height.and_then(vertical),
+        max_width: style.max_width.map(horizontal),
+        max_height: style.max_height.and_then(vertical),
+        ratio: width
+            .zip(height)
+            .map(|(width, height)| width / height)
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
+        scale,
     }
 }
 
@@ -960,6 +1250,16 @@ fn attributes(style: &Style, scale: f32) -> Attrs<'_> {
             cosmic_text::Style::Normal
         })
         .metrics(metrics(style, scale))
+}
+
+/// Makes the placeholder of an image as wide as the image.
+fn image_attributes(image: &InlineImage) -> Attrs<'static> {
+    let [_, right, _, left] = image.margin;
+    let width = left + image.width + right;
+    Attrs::new()
+        .family(Family::Serif)
+        .metrics(Metrics::new(IMAGE_FONT_SIZE, IMAGE_FONT_SIZE))
+        .letter_spacing(width.max(0.0) / IMAGE_FONT_SIZE)
 }
 
 /// The text next to a list item, if any.
