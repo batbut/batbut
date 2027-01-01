@@ -3,6 +3,7 @@
 //! Nothing runs between events: the page is laid out as far as it is scrolled,
 //! and painted when the system asks for it, so an idle window uses no CPU.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -147,8 +148,8 @@ impl View {
             }
         };
         if let Some((anchor, scroll)) = self.anchor.take() {
-            let moved = self.scroll - scroll;
-            self.scroll = f64::from(layout.find(content, fonts, anchor)) + moved;
+            let found = f64::from(layout.find(content, fonts, anchor));
+            self.scroll = follow(self.scroll, scroll, found);
         }
         let window_height = f64::from(size.height);
         let bottom = self.scroll as f32 + LAYOUT_DISTANCE * size.height as f32;
@@ -189,15 +190,15 @@ impl View {
         let Some((_, _, layout)) = &mut self.layout else {
             return;
         };
+        let nodes: HashSet<NodeId> = nodes.iter().copied().collect();
         let (top, height) = (self.scroll as f32, self.window.inner_size().height as f32);
-        let mut is_visible = false;
-        for image in &layout.images {
-            is_visible |= image.top < top + height
+        let is_visible = layout.images.iter().any(|image| {
+            image.top < top + height
                 && image.top + image.height > top
-                && nodes.contains(&image.node);
-        }
+                && nodes.contains(&image.node)
+        });
         let anchor = (layout.anchor(top), self.scroll);
-        let has_moved = nodes.iter().filter(|&&node| layout.rewind(node)).count() > 0;
+        let has_moved = layout.rewind(&nodes);
         if has_moved {
             self.anchor.get_or_insert(anchor);
         }
@@ -251,6 +252,14 @@ impl View {
     }
 }
 
+/// Where to scroll to, now that what was at `old` has moved to `new`.
+fn follow(scroll: f64, old: f64, new: f64) -> f64 {
+    if scroll.is_infinite() {
+        return scroll; // On the way to the end, wherever that is.
+    }
+    (new + scroll - old).max(0.0)
+}
+
 impl App {
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: Box<dyn Error>) {
         self.error = Some(error);
@@ -298,5 +307,22 @@ impl ApplicationHandler<Event> for App {
             Change::Content => view.show(&self.page.title()),
             Change::Images(nodes) => view.update_images(&nodes),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolling_goes_on_while_the_page_changes() {
+        assert_eq!(follow(200.0, 200.0, 800.0), 800.0);
+        assert_eq!(follow(300.0, 200.0, 800.0), 900.0);
+        // Home and End.
+        assert_eq!(follow(0.0, 800.0, 200.0), 0.0);
+        assert_eq!(follow(f64::INFINITY, 200.0, 800.0), f64::INFINITY);
+        // Something changed after the key was pressed, but before drawing.
+        assert_eq!(follow(f64::INFINITY, f64::INFINITY, 800.0), f64::INFINITY);
+        assert_eq!(follow(0.0, f64::INFINITY, 800.0), 0.0);
     }
 }

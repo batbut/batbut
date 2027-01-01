@@ -1,6 +1,6 @@
 //! Draws a [`Layout`] into a pixel buffer.
 
-use cosmic_text::{Color, SwashCache};
+use cosmic_text::{Color, SwashCache, SwashImage};
 
 use crate::fonts::Fonts;
 use crate::images::{Bitmap, Image, Images};
@@ -14,8 +14,17 @@ const SCROLLBAR_MIN_HEIGHT: f32 = 24.0;
 const SCROLLBAR_COLOR: Color = Color::rgba(128, 128, 128, 160);
 
 /// Images of this many glyphs are kept for the next time, which is plenty for
-/// a screen full of text and takes at most a few megabytes.
+/// a screen full of text and normally takes at most a few megabytes.
 const MAX_GLYPH_IMAGES: usize = 4096;
+/// For pages with very large text. One glyph can take a megabyte.
+const MAX_GLYPH_BYTES: usize = 16 << 20;
+
+/// How often the whole window can be painted over, for boxes, images and text
+/// each. Pages need a few layers, unless they try to keep us busy.
+const MAX_LAYERS: usize = 50;
+/// What a glyph counts for at least, in pixels, because finding its image takes
+/// time as well.
+const MIN_GLYPH_AREA: usize = 64;
 
 /// Paints what is visible after scrolling down `scroll` pixels over all of
 /// `pixels`: rows of `width` pixels, each `0x00RRGGBB`.
@@ -31,10 +40,12 @@ pub fn paint(
     if glyph_images.image_cache.len() > MAX_GLYPH_IMAGES {
         glyph_images.image_cache.clear();
     }
+    let most = MAX_LAYERS * pixels.len();
     let scroll = scroll as i32;
     pixels.fill(blend(WHITE, layout.background));
+    let mut painted = 0;
     for rect in &layout.rects {
-        fill(
+        painted += fill(
             pixels,
             width,
             &Rect {
@@ -43,11 +54,15 @@ pub fn paint(
                 ..*rect
             },
         );
+        if painted >= most {
+            break;
+        }
     }
 
     let width = width as usize;
     let height = pixels.len() / width;
     let (top, bottom) = (scroll as f32, scroll as f32 + height as f32);
+    let mut painted = 0;
     for place in &layout.images {
         if place.top < bottom
             && place.top + place.height > top
@@ -56,11 +71,32 @@ pub fn paint(
                 ..
             }) = images.get(place.node)
         {
-            draw(pixels, width, place, scroll, bitmap);
+            painted += draw(pixels, width, place, scroll, bitmap);
+            if painted >= most {
+                break;
+            }
         }
     }
-    for run in layout.runs.iter().filter(|r| r.is_between(top, bottom)) {
+
+    let size = |image: &Option<SwashImage>| {
+        let data = image.as_ref().map_or(0, |image| image.data.len());
+        size_of_val(image) + data
+    };
+    let mut bytes: usize = glyph_images.image_cache.values().map(size).sum();
+    let mut painted = 0;
+    'text: for run in layout.runs.iter().filter(|r| r.is_between(top, bottom)) {
+        let area = (run.size * run.size) as usize;
+        let area = area.min(pixels.len()).max(MIN_GLYPH_AREA);
         for &glyph in layout.glyphs(run) {
+            // Parts of a glyph can be to the left of where it starts.
+            if glyph.x - 2.0 * run.size >= width as f32 {
+                continue;
+            }
+            if painted >= most {
+                break 'text;
+            }
+            painted += area;
+            let count = glyph_images.image_cache.len();
             let (key, left, baseline) = run.image(glyph);
             glyph_images.with_pixels(fonts.system(), key, run.color, |x, y, color| {
                 // Negative positions wrap to huge ones, so one check covers both edges.
@@ -70,6 +106,13 @@ pub fn paint(
                     *pixel = blend(*pixel, fade(color, run.color.a()));
                 }
             });
+            if glyph_images.image_cache.len() > count {
+                bytes += glyph_images.image_cache.get(&key).map_or(0, size);
+                if bytes > MAX_GLYPH_BYTES {
+                    glyph_images.image_cache.clear();
+                    bytes = 0;
+                }
+            }
         }
     }
 }
@@ -93,13 +136,16 @@ pub fn paint_scrollbar(pixels: &mut [u32], width: u32, scroll: u32, page_height:
     fill(pixels, width, &thumb);
 }
 
-fn fill(pixels: &mut [u32], width: u32, rect: &Rect) {
+/// Returns the number of pixels that were painted.
+fn fill(pixels: &mut [u32], width: u32, rect: &Rect) -> usize {
     let clamp = |value: i32| value.clamp(0, width as i32) as usize;
     let columns = clamp(rect.left)..clamp(rect.right);
     if columns.is_empty() {
-        return;
+        return 0;
     }
-    let rows = rect.top.max(0) as usize..rect.bottom.max(0) as usize;
+    let height = pixels.len() / width as usize;
+    let clamp = |value: i32| (value.max(0) as usize).min(height);
+    let rows = clamp(rect.top)..clamp(rect.bottom);
     for row in pixels
         .chunks_exact_mut(width as usize)
         .take(rows.end)
@@ -114,26 +160,35 @@ fn fill(pixels: &mut [u32], width: u32, rect: &Rect) {
             }
         }
     }
+    columns.len() * rows.len()
 }
 
-/// Draws `bitmap`, stretched to the size of `place` if it has another.
-fn draw(pixels: &mut [u32], width: usize, place: &ImageBox, scroll: i32, bitmap: &Bitmap) {
+/// Draws `bitmap`, stretched to the size of `place` if it has another. Returns
+/// the number of pixels that were painted.
+fn draw(pixels: &mut [u32], width: usize, place: &ImageBox, scroll: i32, bitmap: &Bitmap) -> usize {
     let left = place.left.round() as i32;
     let top = place.top.round() as i32 - scroll;
     // At least one pixel, so that no division below is by zero.
     let columns = (place.width.round() as i32).max(1);
     let rows = (place.height.round() as i32).max(1);
     if bitmap.width == 0 || bitmap.height == 0 {
-        return;
+        return 0;
     }
     let is_same_size = (bitmap.width, bitmap.height) == (columns as u32, rows as u32);
 
     let height = (pixels.len() / width) as i32;
     let visible = left.max(0)..left.saturating_add(columns).min(width as i32);
     if visible.is_empty() {
-        return;
+        return 0;
     }
-    for y in top.max(0)..top.saturating_add(rows).min(height) {
+    let samples: Vec<Sample> = if is_same_size {
+        Vec::new()
+    } else {
+        let sample = |x| Sample::new(x - left, columns, bitmap.width);
+        visible.clone().map(sample).collect()
+    };
+    let visible_rows = top.max(0)..top.saturating_add(rows).min(height);
+    for y in visible_rows.clone() {
         let start = y as usize * width;
         let target = &mut pixels[start + visible.start as usize..start + visible.end as usize];
         if is_same_size {
@@ -150,12 +205,12 @@ fn draw(pixels: &mut [u32], width: usize, place: &ImageBox, scroll: i32, bitmap:
             }
         } else {
             let y = Sample::new(y - top, rows, bitmap.height);
-            for (x, pixel) in visible.clone().zip(target) {
-                let x = Sample::new(x - left, columns, bitmap.width);
+            for (&x, pixel) in samples.iter().zip(target) {
                 *pixel = over(*pixel, bitmap.sample(x, y));
             }
         }
     }
+    visible.len() * visible_rows.len()
 }
 
 /// Two neighboring source pixels, and how much of the second one to use.

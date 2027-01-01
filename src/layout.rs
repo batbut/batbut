@@ -7,6 +7,7 @@
 //! a long page is never looked at. So layout stops below what is visible, and
 //! picks up from there when needed.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use cosmic_text::{
@@ -30,6 +31,11 @@ const MAX_PARAGRAPH: usize = 64 << 10;
 /// Number of characters other than ASCII in a row. The text library takes time
 /// by the square of this if the first font lacks them.
 const MAX_WORD: usize = 1000;
+/// An image after this many pieces of text and images starts a new paragraph.
+/// Only pages that try to keep us busy have so many in one.
+const MAX_SPANS: usize = 10_000;
+/// For all checkpoints together, since each has a copy of the blocks around it.
+const MAX_SAVED_BLOCKS: usize = 1 << 16;
 const ZERO_WIDTH_SPACE: char = '\u{200B}';
 
 /// Stands in for an image between text. This is what Unicode has it for.
@@ -63,7 +69,7 @@ pub struct Layout {
     glyphs: Vec<Glyph>,
     pub images: Vec<ImageBox>,
     /// Where each paragraph starts. The first one is the top of the page.
-    paragraphs: Vec<f32>,
+    paragraphs: Vec<Place>,
     position: Position,
     /// Where to continue from when the size of an image becomes known.
     checkpoints: Vec<Checkpoint>,
@@ -80,12 +86,25 @@ pub struct ImageBox {
     pub sizing: Sizing,
 }
 
-/// A place on the page that does not depend on its width.
+/// A place on the page that does not depend on its width or the size of images.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Anchor {
     paragraph: usize,
     /// How far into the paragraph. 1.0 is the start of the next one.
     part: f32,
+    /// What starts at or below this place, as [`Place::content`], and how far
+    /// below. This is exact, but only for a layout with the same `size`.
+    next: u32,
+    distance: f32,
+    size: (f32, f32),
+}
+
+/// Where a paragraph or line starts.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    top: f32,
+    /// How much of the page comes before it; see [`Position::content`].
+    content: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,6 +120,8 @@ pub struct Rect {
 #[derive(Debug)]
 pub struct Line {
     pub top: f32,
+    /// See [`Place::content`].
+    content: u32,
     runs: Range<u32>,
 }
 
@@ -109,7 +130,7 @@ pub struct Line {
 pub struct Run {
     pub color: Color,
     font: fontdb::ID,
-    size: f32,
+    pub size: f32,
     weight: Weight,
     flags: CacheKeyFlags,
     pub baseline: f32,
@@ -178,7 +199,10 @@ impl Layout {
             runs: Vec::new(),
             glyphs: Vec::new(),
             images: Vec::new(),
-            paragraphs: vec![0.0],
+            paragraphs: vec![Place {
+                top: 0.0,
+                content: 0,
+            }],
             checkpoints: Vec::new(),
             position: Position {
                 next: Some(Dom::DOCUMENT),
@@ -198,6 +222,7 @@ impl Layout {
                 spans: Vec::new(),
                 pending_space: false,
                 word: 0,
+                content: 0,
                 margin: Margin::default(),
             },
         }
@@ -209,11 +234,12 @@ impl Layout {
         self.extend_while(content, fonts, |layout| layout.height < bottom);
     }
 
-    /// Goes back to before the image at `node`, because more is known about it
-    /// now. Returns whether that was needed: it may not have been reached yet, or
-    /// have its final size already.
-    pub fn rewind(&mut self, node: NodeId) -> bool {
-        let is_before = |checkpoint: &Checkpoint| checkpoint.image == node;
+    /// Goes back to before the images at `nodes`, because more is known about them
+    /// now. Returns whether that was needed: they may not have been reached yet, or
+    /// have their final size already.
+    pub fn rewind(&mut self, nodes: &HashSet<NodeId>) -> bool {
+        let is_before =
+            |checkpoint: &Checkpoint| checkpoint.waiting.iter().any(|node| nodes.contains(node));
         let Some(index) = self.checkpoints.iter().position(is_before) else {
             return false;
         };
@@ -232,28 +258,60 @@ impl Layout {
 
     /// Returns where `anchor` is, after laying out everything above it.
     pub fn find(&mut self, content: Content, fonts: &mut Fonts, anchor: Anchor) -> f32 {
+        if anchor.size != self.size() {
+            self.extend_while(content, fonts, |layout| {
+                layout.paragraphs.len() <= anchor.paragraph + 1
+            });
+            let paragraph = self.paragraph(anchor.paragraph);
+            return paragraph.start + anchor.part * (paragraph.end - paragraph.start);
+        }
         self.extend_while(content, fonts, |layout| {
-            layout.paragraphs.len() <= anchor.paragraph + 1
+            layout.position.content <= anchor.next || !layout.position.text.is_empty()
         });
-        let paragraph = self.paragraph(anchor.paragraph);
-        paragraph.start + anchor.part * (paragraph.end - paragraph.start)
+        // An image can wrap the text differently, or take its line along if it fails.
+        let places = self.places();
+        let next = places.min_by_key(|place| place.content.abs_diff(anchor.next));
+        next.map_or(0.0, |next| next.top) - anchor.distance
     }
 
-    /// What to remember to get back to `top` in a layout with another width.
+    /// What to remember to get back to `top` in a layout with another width, or
+    /// after [`Self::rewind`].
     pub fn anchor(&self, top: f32) -> Anchor {
-        let above = self.paragraphs.iter().take_while(|&&start| start <= top);
+        // Infinite on the way to the end.
+        let top = if top.is_finite() { top } else { self.height };
+        let above = self.paragraphs.iter().take_while(|start| start.top <= top);
         let index = above.count().max(1) - 1;
         let paragraph = self.paragraph(index);
         let height = (paragraph.end - paragraph.start).max(1.0);
+        let below = self.places().filter(|place| place.top >= top);
+        let next = below
+            .min_by(|a, b| a.top.total_cmp(&b.top))
+            .unwrap_or(self.paragraphs[index]);
         Anchor {
             paragraph: index,
             part: (top - paragraph.start) / height,
+            next: next.content,
+            distance: next.top - top,
+            size: self.size(),
         }
+    }
+
+    /// The width and scale that this was made for.
+    fn size(&self) -> (f32, f32) {
+        (self.position.blocks[0].width, self.position.scale)
+    }
+
+    fn places(&self) -> impl Iterator<Item = Place> {
+        let lines = self.lines.iter().map(|line| Place {
+            top: line.top,
+            content: line.content,
+        });
+        self.paragraphs.iter().copied().chain(lines)
     }
 
     /// From where to where a paragraph goes, including the space after it.
     fn paragraph(&self, index: usize) -> Range<f32> {
-        let start = |index| self.paragraphs.get(index).copied();
+        let start = |index: usize| self.paragraphs.get(index).map(|start| start.top);
         start(index).unwrap_or(self.height)..start(index + 1).unwrap_or(self.height)
     }
 
@@ -341,7 +399,10 @@ struct Flow<'a> {
 /// How far layout was just before an image, by length of each list.
 #[derive(Debug)]
 struct Checkpoint {
-    image: NodeId,
+    /// Images of unknown size: the one to continue from, and others behind it.
+    waiting: Vec<NodeId>,
+    /// Number of blocks in this checkpoint and those before it.
+    saved_blocks: usize,
     height: f32,
     rects: usize,
     lines: usize,
@@ -368,6 +429,11 @@ struct Position {
     pending_space: bool,
     /// Number of characters other than ASCII since the last space.
     word: usize,
+    /// How much of the page comes before the end of `spans`: bytes of text without
+    /// spaces, and one for every block and image. Images also count for the text
+    /// that stands in for them, and can take the spaces around them along when they
+    /// fail. So this does not depend on which of them are there.
+    content: u32,
     /// Space owed before the next content.
     margin: Margin,
 }
@@ -395,12 +461,24 @@ struct Block {
 #[derive(Clone, Debug)]
 struct Span {
     end: usize,
+    /// How much of the page comes before its start and end, as [`Place::content`].
+    content: Range<u32>,
     /// An element with the style of this text.
     element: NodeId,
     /// Background of the inline elements around the text.
     background: Option<Color>,
     /// Set if this is not text but an image.
     image: Option<InlineImage>,
+}
+
+impl Span {
+    /// Whether both are text in the same style.
+    fn looks_like(&self, other: &Self, styles: &Styles) -> bool {
+        self.image.is_none()
+            && other.image.is_none()
+            && std::ptr::eq(styles.get(self.element), styles.get(other.element))
+            && self.background == other.background
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -478,6 +556,9 @@ impl<'a> Flow<'a> {
         if style.display != Display::None && element.name.local == local_name!("br") {
             self.push_newline();
             self.end_span(node);
+            if self.layout.position.text.len() > MAX_PIECE {
+                self.lay_out_paragraph();
+            }
             return false;
         }
         if style.display != Display::None && element.name.local == local_name!("img") {
@@ -504,17 +585,24 @@ impl<'a> Flow<'a> {
         }
 
         let is_block = style.display != Display::Inline;
+        let text = element.attribute(&local_name!("alt")).unwrap_or_default();
+        let text = &text[..text.floor_char_boundary(MAX_PIECE)];
+        let content = 1 + text.len() as u32;
         if images::source(self.dom, node).is_none()
             || matches!(self.images.get(node), Some(Image::Failed))
         {
             if is_block {
                 self.open_block(node, element, style, None);
             }
-            let text = element.attribute(&local_name!("alt")).unwrap_or_default();
-            self.push_text(node, &text[..text.floor_char_boundary(MAX_PIECE)]);
+            let end = self.layout.position.content + content;
+            self.push_text(node, text);
+            self.layout.position.content = end;
             return;
         }
 
+        if !is_block && self.layout.position.spans.len() >= MAX_SPANS {
+            self.finish_paragraph();
+        }
         let available = self.block().width;
         let sizing = sizing(element, style, available, self.layout.position.scale);
         let size = self.images.size(node);
@@ -526,7 +614,10 @@ impl<'a> Flow<'a> {
             self.open_block(node, element, style, Some(width));
             let top = self.commit_margin();
             let left = self.block().x;
-            self.layout.paragraphs.push(top);
+            self.layout.paragraphs.push(Place {
+                top,
+                content: self.layout.position.content,
+            });
             self.layout.images.push(ImageBox {
                 node,
                 left,
@@ -550,12 +641,24 @@ impl<'a> Flow<'a> {
             };
             self.push_image(node, image);
         }
+        self.layout.position.content += content;
     }
 
     fn add_checkpoint(&mut self, image: NodeId) {
         let layout = &mut *self.layout;
+        let mut saved_blocks = layout.position.blocks.len();
+        if let Some(last) = layout.checkpoints.last_mut() {
+            saved_blocks += last.saved_blocks;
+            // The whole paragraph has to be laid out again anyway.
+            let in_same_paragraph = last.paragraphs == layout.paragraphs.len();
+            if in_same_paragraph || saved_blocks > MAX_SAVED_BLOCKS {
+                last.waiting.push(image);
+                return;
+            }
+        }
         layout.checkpoints.push(Checkpoint {
-            image,
+            waiting: vec![image],
+            saved_blocks,
             height: layout.height,
             rects: layout.rects.len(),
             lines: layout.lines.len(),
@@ -571,6 +674,7 @@ impl<'a> Flow<'a> {
     /// decides on it.
     fn open_block(&mut self, node: NodeId, element: &Element, style: &Style, width: Option<f32>) {
         self.finish_paragraph();
+        self.layout.position.content += 1;
 
         let scale = self.layout.position.scale;
         let rects = self.layout.rects.len();
@@ -805,6 +909,13 @@ impl<'a> Flow<'a> {
         let position = &mut self.layout.position;
         if std::mem::take(&mut position.pending_space) {
             position.text.pop();
+            // The line break takes the place of a space that was counted already.
+            if let Some(last) = position.spans.last_mut()
+                && last.end > position.text.len()
+            {
+                position.content += 1;
+                last.content.end += 1;
+            }
         }
         position.text.push('\n');
     }
@@ -815,6 +926,7 @@ impl<'a> Flow<'a> {
         position.pending_space = false;
         position.spans.push(Span {
             end: position.text.len(),
+            content: position.content..position.content + 1,
             element,
             background: None,
             image: Some(image),
@@ -824,9 +936,9 @@ impl<'a> Flow<'a> {
     /// Marks the text since the previous span as being directly in `element`.
     fn end_span(&mut self, element: NodeId) {
         let block = self.block().node;
-        let Position { text, spans, .. } = &mut self.layout.position;
-        let end = text.len();
-        if end == spans.last().map_or(0, |span| span.end) {
+        let Position { text, spans, .. } = &self.layout.position;
+        let (start, end) = (spans.last().map_or(0, |span| span.end), text.len());
+        if start == end {
             return;
         }
 
@@ -839,21 +951,23 @@ impl<'a> Flow<'a> {
             node = parent.expect("blocks contain their text");
         }
 
-        let style = self.styles.get(element);
-        match spans.last_mut() {
-            Some(last)
-                if last.image.is_none()
-                    && std::ptr::eq(self.styles.get(last.element), style)
-                    && last.background == background =>
-            {
+        let position = &mut self.layout.position;
+        let before = position.content;
+        position.content += without_spaces(&position.text[start..end]);
+        let span = Span {
+            end,
+            content: before..position.content,
+            element,
+            background,
+            image: None,
+        };
+        match position.spans.last_mut() {
+            // An image that failed may be in between.
+            Some(last) if last.content.end == before && last.looks_like(&span, self.styles) => {
                 last.end = end;
+                last.content.end = span.content.end;
             }
-            _ => spans.push(Span {
-                end,
-                element,
-                background,
-                image: None,
-            }),
+            _ => position.spans.push(span),
         }
     }
 
@@ -869,7 +983,9 @@ impl<'a> Flow<'a> {
 
     fn lay_out_paragraph(&mut self) {
         let top = self.commit_margin();
-        self.layout.paragraphs.push(top);
+        let Position { spans, content, .. } = &self.layout.position;
+        let content = spans.first().map_or(*content, |span| span.content.start);
+        self.layout.paragraphs.push(Place { top, content });
         let scale = self.layout.position.scale;
         let &mut Block { node, x, width, .. } = self.block();
         let style = self.styles.get(node);
@@ -901,16 +1017,17 @@ impl<'a> Flow<'a> {
 
         let first_baseline = self.buffer.layout_runs().next().map(|run| run.line_y);
         if let Some(baseline) = first_baseline {
-            self.place_markers(top, top + baseline);
+            self.place_markers(Place { top, content }, top + baseline);
         }
         let spans = std::mem::take(&mut self.layout.position.spans);
+        let text = std::mem::take(&mut self.layout.position.text);
+        let (start, rich_text) = (Place { top, content }, (&*text, &*spans));
         self.layout
-            .place(&self.buffer, self.styles, &spans, x, top, scale);
-        self.layout.position.text.clear();
+            .place(&self.buffer, self.styles, rich_text, x, start, scale);
     }
 
     /// Puts the markers of list items that start here to the left of their first line.
-    fn place_markers(&mut self, top: f32, baseline: f32) {
+    fn place_markers(&mut self, start: Place, baseline: f32) {
         let scale = self.layout.position.scale;
         for i in 0..self.layout.position.blocks.len() {
             let block = &mut self.layout.position.blocks[i];
@@ -921,6 +1038,7 @@ impl<'a> Flow<'a> {
             let style = self.styles.get(element);
             let spans = [Span {
                 end: marker.len(),
+                content: start.content..start.content,
                 element,
                 background: None,
                 image: None,
@@ -944,18 +1062,26 @@ impl<'a> Flow<'a> {
             self.layout.place(
                 &buffer,
                 self.styles,
-                &spans,
+                (&marker, &spans),
                 x,
-                baseline - run.line_y,
+                Place {
+                    top: baseline - run.line_y,
+                    ..start
+                },
                 scale,
             );
             self.layout.height = height;
             if let Some(line) = self.layout.lines.last_mut() {
                 // Keeps the lines sorted even if the marker is taller than the text.
-                line.top = top;
+                line.top = start.top;
             }
         }
     }
+}
+
+/// Number of bytes in `text` other than spaces.
+fn without_spaces(text: &str) -> u32 {
+    text.bytes().filter(|&byte| byte != b' ').count() as u32
 }
 
 /// Fills `buffer` with text made of `spans`, in a block with `style`.
@@ -1010,19 +1136,38 @@ fn shape(
 }
 
 impl Layout {
-    /// Adds the lines in `buffer` with their top left corner at `x` and `top`.
+    /// Adds the lines in `buffer` with their top left corner at `x` and `start`.
     fn place(
         &mut self,
         buffer: &Buffer,
         styles: &Styles,
-        spans: &[Span],
+        (text, spans): (&str, &[Span]),
         x: f32,
-        top: f32,
+        start: Place,
         scale: f32,
     ) {
+        // Where the text library's current line starts in `text`, and which of
+        // `spans` the current one of ours starts in. `content` is what comes before
+        // the byte `counted`.
+        let (mut line_index, mut line_start) = (0, 0);
+        let (mut span_index, mut counted, mut content) = (0, 0, start.content);
         // Lines with images in them are higher than the text library thinks.
-        let mut top = top;
+        let mut top = start.top;
         for line in buffer.layout_runs() {
+            for before in &buffer.lines[line_index..line.line_i] {
+                line_start += before.text().len() + before.ending().as_str().len();
+            }
+            line_index = line.line_i;
+            let first = line.glyphs.iter().map(|glyph| glyph.start).min();
+            let index = line_start + first.unwrap_or(0);
+            while span_index + 1 < spans.len() && spans[span_index].end <= index {
+                counted = spans[span_index].end;
+                span_index += 1;
+                content = spans[span_index].content.start;
+            }
+            content += text.get(counted..index).map_or(0, without_spaces);
+            counted = counted.max(index);
+
             let first_run = self.runs.len();
             let images = line.glyphs.iter().filter_map(|glyph| {
                 let span = &spans[glyph.metadata];
@@ -1053,7 +1198,12 @@ impl Layout {
                 });
             }
 
-            for glyphs in line.glyphs.chunk_by(|a, b| a.metadata == b.metadata) {
+            // Text around an image that failed is drawn as if that was never there.
+            let belong_together = |a: &LayoutGlyph, b: &LayoutGlyph| {
+                let (a, b) = (a.metadata, b.metadata);
+                a == b || (a.abs_diff(b) == 1 && spans[a].looks_like(&spans[b], styles))
+            };
+            for glyphs in line.glyphs.chunk_by(belong_together) {
                 let span = &spans[glyphs[0].metadata];
                 if span.image.is_some() {
                     continue;
@@ -1069,6 +1219,7 @@ impl Layout {
             }
             self.lines.push(Line {
                 top: baseline - above,
+                content,
                 runs: first_run as u32..self.runs.len() as u32,
             });
             self.height = baseline + below;
@@ -1337,5 +1488,48 @@ mod tests {
         assert_eq!(marker(ListStyle::LowerAlpha, 0), "0.");
         assert_eq!(marker(ListStyle::LowerRoman, 1994), "mcmxciv.");
         assert_eq!(marker(ListStyle::UpperRoman, 4000), "4000.");
+    }
+
+    /// Lays out all of `html` in the font Ahem.
+    fn lay_out(html: &str) -> Layout {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../tests/fonts/Ahem.ttf").to_vec());
+        db.set_serif_family("Ahem");
+        let mut fonts = Fonts::new("en-US".into(), db);
+        let dom = crate::html::parse(html.as_bytes()).unwrap();
+        let content = Content {
+            dom: &dom,
+            styles: &Styles::new(&dom, &std::collections::HashMap::new(), &fonts),
+            images: &Images::default(),
+        };
+        layout(content, &mut fonts, 800, 1.0)
+    }
+
+    #[test]
+    fn many_images_in_one_paragraph_take_little_memory() {
+        let layout = lay_out(&"<img src=a>".repeat(2000));
+        assert_eq!(layout.images.len(), 2000);
+        let spans = layout.checkpoints.iter().map(|c| c.position.spans.len());
+        let spans: usize = spans.sum();
+        assert!(spans <= 2000, "{spans}");
+    }
+
+    #[test]
+    fn many_images_in_deep_blocks_take_little_memory() {
+        let html = "<div>".repeat(500) + &"<p><img src=a>".repeat(500);
+        let layout = lay_out(&html);
+        assert_eq!(layout.images.len(), 500);
+        let blocks = layout.checkpoints.iter().map(|c| c.position.blocks.len());
+        let blocks: usize = blocks.sum();
+        assert!(blocks <= 1 << 16, "{blocks}");
+    }
+
+    #[test]
+    fn paragraphs_with_too_many_images_are_split() {
+        let count = MAX_SPANS + 10;
+        let layout = lay_out(&"<img src=a width=9 height=9>".repeat(count));
+        assert_eq!(layout.images.len(), count);
+        // The first one is the top of the page.
+        assert_eq!(layout.paragraphs.len(), 3);
     }
 }

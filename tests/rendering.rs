@@ -1,7 +1,7 @@
 //! Lays out and paints pages with the Ahem font, where every glyph is a square
 //! of 1em. At the default font size that makes a character 16 pixels wide.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use batbut::css::FontFamily;
@@ -485,6 +485,30 @@ fn preformatted_text_keeps_empty_lines() {
 }
 
 #[test]
+fn many_line_breaks_are_laid_out_in_pieces() {
+    for (line, count) in [
+        ("<br>", 10_000),
+        ("aaa bbb<br>", 2000),
+        ("a <br> b<br>", 2000),
+    ] {
+        let mut page = Page::new(&line.repeat(count));
+        let mut partial = page.start(800);
+        page.extend(&mut partial, 600.0);
+        assert!(!partial.is_complete(), "{line}");
+
+        // Every line is still one line, and no line is added between pieces.
+        let layout = page.lay_out(800, 1.0);
+        let tops: Vec<_> = layout.lines.iter().map(|line| line.top).collect();
+        assert_eq!(tops.len(), count * line.matches("<br>").count());
+        let height = tops[1] - tops[0];
+        assert!(
+            tops.windows(2)
+                .all(|two| (two[1] - two[0] - height).abs() < 0.1)
+        );
+    }
+}
+
+#[test]
 fn long_preformatted_text_is_laid_out_in_pieces() {
     let line = "a".repeat(99);
     let page = format!(
@@ -727,6 +751,16 @@ fn broken_images_become_text_of_their_own() {
 }
 
 #[test]
+fn an_image_that_failed_does_not_split_the_line_below_the_text() {
+    let mut page = Page::new("<u>aa<img src=x>bb</u>");
+    let image = page.lay_out(800, 1.0).images[0].node;
+    page.images.insert(image, Image::Failed);
+    let rects = page.lay_out(800, 1.0).rects;
+    assert_eq!(rects.len(), 1);
+    assert_eq!((rects[0].left, rects[0].right), (8, 8 + 4 * EM));
+}
+
+#[test]
 fn images_for_counting_readers_are_left_out() {
     let page = "<img src=x width=1 height=1 alt=a><img src=x width=0 height=0>";
     assert!(lay_out(page, 800, 1.0).images.is_empty());
@@ -751,13 +785,13 @@ fn layout_continues_from_an_image_once_its_size_is_known() {
         let node = image_node(&page, alt);
         let before = layout.height;
         page.images.insert(node, loaded(width, height));
-        layout.rewind(node);
+        layout.rewind(&HashSet::from([node]));
         page.extend(&mut layout, f32::INFINITY);
         assert!(layout.height > before);
         assert_same_layout(&layout, &page.lay_out(200, 1.0));
 
         // Its size is final now, so nothing has to be done again.
-        layout.rewind(node);
+        layout.rewind(&HashSet::from([node]));
         assert!(layout.is_complete());
     }
 }
@@ -803,4 +837,258 @@ fn images_are_drawn_and_stretched() {
     // One pixel becomes eight.
     let stretched = draw(1, 1, &[r]);
     assert_eq!(stretched[..6], [red, red, red, red, blue, blue]);
+}
+
+/// Gives `node` its image, like the window does, and returns where `top` went.
+fn arrive(page: &mut Page, layout: &mut Layout, node: NodeId, image: Image, top: f32) -> f32 {
+    let anchor = layout.anchor(top);
+    page.images.insert(node, image);
+    layout.rewind(&HashSet::from([node]));
+    let (content, fonts) = page.parts();
+    let found = layout.find(content, fonts, anchor);
+    page.extend(layout, f32::INFINITY);
+    found
+}
+
+/// Scrolls to the tenth line from the end, lets the image called `i` arrive, and
+/// checks that the line did not move.
+fn assert_line_stays(html: &str) {
+    let line = |layout: &Layout| layout.lines[layout.lines.len() - 10].top;
+    // Also if the line before it is still partly visible.
+    for distance in [0.0, 7.0] {
+        let mut page = Page::new(html);
+        let mut layout = page.lay_out(800, 1.0);
+        let node = image_node(&page, "i");
+        let top = line(&layout) - distance;
+        let found = arrive(&mut page, &mut layout, node, loaded(100, 600), top);
+        assert_close(&[found], &[line(&layout) - distance]);
+    }
+}
+
+#[test]
+fn an_image_does_not_move_the_text_around_it() {
+    let lines = |letter: &str, count| format!("{letter}<br>").repeat(count);
+    let body = "<body style='margin: 0'><p style='margin: 0'>";
+    // In the same paragraph, below and above the line.
+    assert_line_stays(&format!("{body}{}<img src=x alt=i>", lines("a", 20)));
+    let image = format!("{}<img src=x alt=i><br>", lines("a", 5));
+    assert_line_stays(&format!("{body}{image}{}", lines("b", 20)));
+    // In a paragraph of its own.
+    for style in ["", " style='display: block'"] {
+        let image = format!("<div><img src=x alt=i{style}></div>");
+        assert_line_stays(&format!("{body}a{image}{}", "<p>b".repeat(20)));
+    }
+}
+
+#[test]
+fn an_image_that_wraps_the_text_differently_hardly_moves_it() {
+    let text = "aaa bbb ".repeat(50);
+    let mut page = Page::new(&format!("{text}<img src=x alt=i> {text}"));
+    let mut layout = page.lay_out(800, 1.0);
+    let node = image_node(&page, "i");
+    let (top, height) = (layout.lines[layout.lines.len() - 3].top, layout.height);
+    let found = arrive(&mut page, &mut layout, node, loaded(100, 600), top);
+    let moved = found - top - (layout.height - height);
+    assert!(moved.abs() < 20.0, "{moved}");
+}
+
+#[test]
+fn an_image_that_fails_does_not_move_the_text() {
+    let after = "<p>b".repeat(50);
+    for image in [
+        "<div><img src=x></div>",
+        "<div><img src=x style='display: block'></div>",
+        "<ul><li><img src=x></ul><ul><li></li><li>a</ul>",
+        // Long enough for several lines.
+        "<div><img src=x alt='aaa bbb ccc ddd eee fff ggg hhh'></div>",
+        "a<br>a<br><img src=x alt='aaa bbb ccc ddd eee fff ggg hhh'><br>a<br>a<br>a",
+    ] {
+        let mut page = Page::new(&format!("<p>a<p>a{image}{after}"));
+        let mut layout = page.lay_out(200, 1.0);
+        let node = layout.images[0].node;
+        for below in [20, 51] {
+            page.images = Images::default();
+            layout.rewind(&HashSet::from([node]));
+            page.extend(&mut layout, f32::INFINITY);
+            let top = layout.lines[layout.lines.len() - below].top;
+            let found = arrive(&mut page, &mut layout, node, Image::Failed, top);
+            let line = &layout.lines[layout.lines.len() - below];
+            assert_close(&[found], &[line.top]);
+        }
+    }
+}
+
+#[test]
+fn an_icon_that_fails_in_many_places_does_not_move_the_text() {
+    // Lines that are too short to hide a small mistake. The one to look at is the
+    // tenth from the end.
+    let (items, breaks) = ("<li>b".repeat(20), "b<br>".repeat(20));
+    for page in [
+        format!("<ul>{}{items}", "<li><img src=x> a".repeat(40)),
+        format!("<p>{}{breaks}", "a <img src=x><br>".repeat(40)),
+        format!("<p>{}{breaks}", "a <img src=x> a<br>".repeat(40)),
+        format!("<pre>{}{}", "a<img src=x>a\n".repeat(40), "b\n".repeat(20)),
+        format!(
+            "<p style='white-space: pre-line'>{}{}",
+            "a <img src=x>\n".repeat(40),
+            "b\n".repeat(20)
+        ),
+    ] {
+        let mut page = Page::new(&page);
+        let mut layout = page.lay_out(800, 1.0);
+        let line = |layout: &Layout| layout.lines[layout.lines.len() - 10].top;
+        let top = line(&layout);
+        for image in &layout.images {
+            page.images.insert(image.node, Image::Failed);
+        }
+        let first = layout.images[0].node;
+        let found = arrive(&mut page, &mut layout, first, Image::Failed, top);
+        assert_close(&[found], &[line(&layout)]);
+    }
+}
+
+#[test]
+fn scrolling_past_the_layout_survives_an_image() {
+    let mut page = Page::new(&format!("<img src=x alt=i>{}", "<p>a".repeat(500)));
+    let mut layout = page.start(800);
+    page.extend(&mut layout, 1200.0);
+    let (node, top) = (image_node(&page, "i"), 5000.0);
+    assert!(layout.height < top);
+    let found = arrive(&mut page, &mut layout, node, loaded(10, 100), top);
+    assert!((top..=top + 100.0).contains(&found), "{found}");
+}
+
+#[test]
+fn an_image_does_not_move_other_images() {
+    let image = "<img src=x width=100 height=100 style='display: block'>";
+    let page = format!(
+        "<img src=x alt=i style='display: block'>{}",
+        image.repeat(20)
+    );
+    let mut page = Page::new(&page);
+    let mut layout = page.lay_out(800, 1.0);
+    let node = image_node(&page, "i");
+    let top = layout.images[10].top;
+    let found = arrive(&mut page, &mut layout, node, loaded(100, 600), top);
+    assert_close(&[found], &[layout.images[10].top]);
+}
+
+#[test]
+fn the_start_of_the_page_stays_visible() {
+    for style in ["", " style='display: block'"] {
+        let page = format!("<body style='margin: 0'><img src=x alt=i{style}><div>a</div><p>b");
+        let mut page = Page::new(&page);
+        let mut layout = page.lay_out(800, 1.0);
+        let node = image_node(&page, "i");
+        let found = arrive(&mut page, &mut layout, node, loaded(100, 600), 0.0);
+        assert_eq!(found, 0.0);
+    }
+}
+
+#[test]
+fn the_end_can_be_remembered() {
+    let mut page = Page::new(&long_page());
+    let mut layout = page.lay_out(200, 1.0);
+    let anchor = layout.anchor(f32::INFINITY);
+    let (content, fonts) = page.parts();
+    let found = layout.find(content, fonts, anchor);
+    assert_close(&[found], &[layout.height]);
+}
+
+#[test]
+fn large_glyphs_do_not_fill_the_memory() {
+    let html: String = (0..40)
+        .map(|i| {
+            format!(
+                "<p style='margin:0;line-height:0;font-size:{}px'>x",
+                900 + i
+            )
+        })
+        .collect();
+    let mut page = Page::new(&html);
+    let layout = page.lay_out(800, 1.0);
+    let mut glyphs = SwashCache::new();
+    let mut pixels = vec![0; 800 * 600];
+    paint::paint(
+        &layout,
+        &page.images,
+        &mut page.fonts,
+        &mut glyphs,
+        &mut pixels,
+        800,
+        0,
+    );
+    let images = glyphs.image_cache.values().flatten();
+    let bytes: usize = images.map(|image| image.data.len()).sum();
+    assert!(bytes <= 16 << 20, "{bytes}");
+}
+
+#[test]
+fn glyphs_outside_the_window_are_not_drawn() {
+    let page = "<body style='margin:0'><p style='margin:0;white-space:nowrap'>";
+    let text: String = ('A'..='Z').collect();
+    let mut page = Page::new(&format!("{page}{text}"));
+    let layout = page.lay_out(32, 1.0);
+    let mut glyphs = SwashCache::new();
+    let mut pixels = vec![0; 32 * 20];
+    paint::paint(
+        &layout,
+        &page.images,
+        &mut page.fonts,
+        &mut glyphs,
+        &mut pixels,
+        32,
+        0,
+    );
+    let count = glyphs.image_cache.len();
+    assert!((2..=5).contains(&count), "{count}");
+}
+
+#[test]
+fn piles_of_layers_are_cut_off() {
+    let (width, height) = (20, 20);
+    // The color of the pixel in the middle tells which layer was painted last.
+    let last = |count: u32, element: &dyn Fn(u32) -> String| {
+        let html: String = (1..=count).map(element).collect();
+        let mut page = Page::new(&format!("<body style='margin: 0'>{html}"));
+        let layout = page.lay_out(width, 1.0);
+        for (i, place) in layout.images.iter().enumerate() {
+            let bitmap = Bitmap {
+                width: 1,
+                height: 1,
+                pixels: [0xFF00_0001 + i as u32].into(),
+                opaque: true,
+            };
+            let bitmap = Some(Arc::new(bitmap));
+            let image = Image::Loaded {
+                size: (1, 1),
+                bitmap,
+            };
+            page.images.insert(place.node, image);
+        }
+        page.paint(&layout, width, height, 0)[(width * height / 2 + width / 2) as usize]
+    };
+    let image = |_| {
+        "<img src=x style='display: block; width: 90px; height: 90px; margin-bottom: -90px'>".into()
+    };
+    let rect = |i| {
+        format!("<div style='background: #{i:06x}; padding-top: 90px; margin-bottom: -90px'></div>")
+    };
+    let text =
+        |i| format!("<p style='margin: 0; line-height: 0; font-size: 90px; color: #{i:06x}'>x");
+    for element in [&image as &dyn Fn(u32) -> String, &rect, &text] {
+        assert_eq!(last(20, element), 20);
+        let painted = last(200, element);
+        assert!((50..100).contains(&painted), "{painted}");
+    }
+
+    // Tiny glyphs take time as well. Lines are at least 0.01 pixels high.
+    let tiny = |i| {
+        let style = "margin: 0 0 -0.01px 8px; line-height: 0; font-size: 5px";
+        let first = if i == 1 { "padding-top: 10px" } else { "" };
+        format!("<p style='{style}; color: #{i:06x}; {first}'>x")
+    };
+    assert_eq!(last(100, &tiny), 100);
+    let painted = last(600, &tiny);
+    assert!((200..400).contains(&painted), "{painted}");
 }
