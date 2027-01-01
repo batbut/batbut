@@ -49,6 +49,11 @@ tahap ada di `README.md`.
 - Jangan menulis lebih ringan dari browser atau alat lain sebelum diukur sendiri.
 - Kode sendiri tidak memakai `unsafe`.
 
+- Tujuan lain selain jendela sendiri: terminal (`--dump`, `--tui`), agen AI (`--mcp`), dan
+  menggantikan WebView2 di aplikasi lain (langkah W1-W6 di `README.md`). Rancangannya di
+  repo `riset`, folder `desain`. Semua memakai engine yang sama, tanpa Chrome.
+- JavaScript dari web tidak menyala sebelum ada sandbox (tahap 7).
+
 - Buat sendiri: DOM, cascade style, layout, paint, manajemen tab.
 - Pakai library: `html5ever`, `cssparser`, `cosmic-text`, `winit`, `softbuffer`,
   `ureq` + `rustls` (`aws-lc-rs`), dan decoder gambar tanpa `unsafe` (sudah dipakai),
@@ -73,7 +78,15 @@ gaya bawaan browser ada di `ua.css`.
 - Jalankan: `cargo run -- tests/pages/styled.html`.
 - Semua aturan tentang apa yang boleh dijangkau halaman ada di `net.rs`
   (`permitted`, `Addresses`, `CachingResolver`). Jangan membuka koneksi di tempat
-  lain.
+  lain. `Client` punya dua agent: `public` hanya ke internet, `local` hanya ke
+  jaringan sendiri. Agent yang mendapat jawaban yang menentukan `is_local`, bukan
+  nama situsnya. Halaman dari server lokal tidak pernah disimpan di cache.
+- Semua yang bisa dibuat besar oleh halaman harus punya batas dan tes: `MAX_PARTS`
+  (`css.rs`), `MAX_WORK` (`selector.rs`), `MAX_STYLESHEET_TEXT` dan
+  `MAX_STYLESHEET_TIME` (`page.rs`), `MAX_WAITING_PIXELS` (`loader.rs`),
+  `MAX_PARAGRAPH`, `MAX_SPANS`, dan `MAX_SAVED_BLOCKS` (`layout.rs`), `MAX_LAYERS`
+  dan `MAX_GLYPH_BYTES` (`paint.rs`). Kalau batasnya tercapai, sisa halaman tampil
+  lebih sederhana; halamannya tidak ditolak.
 - User-Agent jujur menyebut batbut: `batbut/<versi> (+https://batbut.github.io)`.
   Situsnya ada di repo `git@github.com:batbut/batbut.github.io.git`, dan bagian
   "Pemilik situs" di sana menjelaskan perilaku jaringan batbut: perbarui kalau
@@ -90,7 +103,8 @@ gaya bawaan browser ada di `ua.css`.
   1em, jadi posisi bisa diperiksa persis tanpa bergantung pada font sistem.
 - `Layout` berhenti sedikit di bawah layar dan dilanjutkan dengan `extend_to` saat
   di-scroll. Jaga supaya hanya menambah dari atas ke bawah: yang sudah terlihat
-  tidak boleh bergeser.
+  tidak boleh bergeser. Posisi baca diingat lewat `Layout::anchor`, yang menghitung
+  isi halaman tanpa spasi, jadi gambar yang datang atau gagal tidak menggesernya.
 - Teks hanya memakai font yang didaftarkan lewat `Fonts::prepare` dan
   `add_fallbacks`. Jangan daftarkan semua font sistem: library teks membuka semuanya
   untuk setiap gaya baru (25-35 ms per gaya).
@@ -113,7 +127,10 @@ Batasan yang sudah diketahui:
 - Flex, grid, dan tabel masih ditumpuk sebagai blok biasa (tahap 5).
 - `<sub>` dan `<sup>` tidak menambah tinggi baris seperti di Chromium.
 - Style masih dihitung untuk seluruh halaman di awal, setelah semua stylesheet
-  datang (paling lama 10 detik per berkas).
+  datang: paling lama 10 detik per berkas dan 20 detik untuk semuanya. Batas 20 detik
+  hanya diperiksa saat sebuah berkas datang atau gagal, karena belum ada timer.
+- Setiap gambar tanpa ukuran yang datang menata ulang paragrafnya dan semua di
+  bawahnya, jadi halaman dengan ribuan gambar seperti itu masih boros CPU.
 - Gambar yang gagal dimuat dan ukurannya sudah pasti tampil kosong, tanpa `alt`.
 - Setiap start mengindeks semua font sistem (sekitar 60 ms CPU di Windows). Indeks
   yang disimpan di disk adalah penghematan berikutnya.

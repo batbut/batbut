@@ -74,11 +74,14 @@ tahap 7 selesai, karena belum ada sandbox.
 | 1 | HTML lokal → DOM → layout blok → jendela | Judul dan paragraf tampil | Selesai (v0.1.0) |
 | 2 | Cascade CSS, box model, teks inline | Artikel sederhana tampil rapi | Selesai (v0.2.0) |
 | 3 | HTTP/HTTPS, gambar, cache | Bisa membuka `example.com` | Selesai (v0.3.0) |
-| 4 | Klik link, riwayat, form (scroll sudah jadi lebih dulu) | Bisa menjelajah antarhalaman | Berikutnya |
-| 5 | Flexbox, tabel, position, grid | Wikipedia terbaca baik | |
-| 6 | QuickJS, API DOM, event loop | Situs dengan JavaScript ringan berfungsi | |
+| 3b | `batbut --dump alamat`: halaman sebagai teks di terminal | Artikel Wikipedia tercetak dengan tabel dan pangkat yang benar; halaman yang gagal punya kode keluar sendiri | Berikutnya |
+| 3c | `batbut --mcp` untuk agen AI, tanpa Chrome dan tanpa port terbuka | Dua program agen bisa membuka halaman, mengikuti link, dan mencari teks; ada angka pembanding dengan Playwright, chromedriver, dan Lightpanda | |
+| 4 | Klik link, riwayat, form, pilih dan salin teks (scroll sudah jadi lebih dulu) | Bisa menjelajah antarhalaman | |
+| 4b | `batbut --tui`: menjelajah di dalam terminal | Tiga artikel yang saling bertaut bisa dibaca di terminal Windows, Linux, dan macOS | |
+| 5 | Flexbox, tabel, position, grid, `var()`, `calc()`, `@media` | Wikipedia terbaca baik | |
+| 6 | Mesin JavaScript tanpa JIT, dipilih dari [hasil pengukuran](https://github.com/batbut/riset/tree/main/eksperimen/04-mesin-javascript), API DOM, event loop | Situs dengan JavaScript ringan berfungsi | |
 | 7 | Tab, proses terpisah, sandbox | Satu tab crash, yang lain tetap hidup | |
-| 8 | Web Platform Tests dan benchmark RAM/CPU | Ada angka pembanding dengan Edge | |
+| 8 | Web Platform Tests dan benchmark RAM/CPU | Ada angka pembanding dengan Edge dan alat agen AI lain | |
 
 Setiap tahap harus menjaga kedua janji, ringan dan aman:
 
@@ -87,11 +90,34 @@ Setiap tahap harus menjaga kedua janji, ringan dan aman:
 | 1 | Node DOM ringkas, CPU 0% saat diam | HTML rusak atau bersarang sangat dalam tidak membuat crash |
 | 2 | Style dipakai bersama, 8 byte per glyph | Ukuran font dibatasi, waktu pencocokan selector tidak bisa meledak |
 | 3 | Gambar di-decode sesuai ukuran tampil, hanya di dekat layar; script tidak diunduh | TLS lewat `rustls`, sertifikat selalu diperiksa; situs tidak bisa menjangkau jaringan lokal; gambar jahat tidak bisa menghabiskan memori |
+| 3b | Tanpa font, layout, gambar, dan jendela; selesai setelah satu halaman | Karakter kontrol dan teks tersembunyi dibuang; jaringan lokal hanya dengan `--local` |
+| 3c | Hanya teks dan alamat yang disimpan; CPU 0% saat menunggu | Tanpa cookie, login, dan JavaScript; orang bisa membatasi situs dengan `--site` |
 | 4 | Hanya sampai sedikit di bawah layar yang dihitung, hanya yang terlihat yang digambar (sudah jadi) | Alamat asli situs selalu terlihat, peringatan saat form dikirim tanpa HTTPS |
+| 4b | Hanya baris di dekat layar yang disusun, digambar ulang hanya setelah tombol ditekan | Hanya teks yang sudah disaring yang sampai ke terminal |
 | 5 | Hanya bagian yang berubah yang dihitung ulang | Batas ukuran dan kedalaman layout |
-| 6 | QuickJS tanpa JIT, hemat memori | Batas memori dan waktu untuk setiap script |
+| 6 | Tanpa JIT, hemat memori | Batas memori dan waktu untuk setiap script; script dari web baru menyala setelah ada sandbox |
 | 7 | Tab lama dibekukan lalu dibuang sesuai anggaran memori | Setiap tab di proses terpisah dengan sandbox |
 | 8 | Benchmark RAM dan CPU melawan Edge | Fuzzing untuk parser HTML, CSS, dan gambar |
+
+### Menggantikan Microsoft Edge WebView2
+
+Banyak aplikasi Windows menampilkan isinya lewat WebView2. batbut ingin bisa menggantikannya, dimulai dari aplikasi
+yang isinya dokumen. Caranya sudah terbukti: aplikasi WebView2 kecil yang tidak diubah menampilkan halaman lewat
+batbut, hanya dengan [pengaturan resmi Windows](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/webview2-idl)
+([percobaan dan angkanya](https://github.com/batbut/riset/tree/main/eksperimen/03-pengganti-webview2)). Yang belum ada
+adalah sisa kemampuannya.
+
+| Langkah | Yang dikerjakan | Tanda selesai | Sesudah tahap |
+|---|---|---|---|
+| W1 | Halaman batbut di dalam jendela aplikasi lain, hanya untuk isi milik aplikasi itu | Contoh aplikasi menampilkan bantuan, dan klik link sampai ke aplikasi | 4 |
+| W2 | Inti antarmuka WebView2, untuk aplikasi yang memilih batbut | Contoh C++ dan C# tampil dengan kedua mesin; yang diganti hanya folder mesinnya | 5 |
+| W3 | Pesan antara halaman dan aplikasi | Pesan bolak-balik berjalan, dan teks sisipan tidak bisa mengirim pesan | 6 |
+| W4 | Mesin di proses terpisah dengan sandbox | Mesin dimatikan paksa, aplikasinya tetap hidup | 7 |
+| W5 | Aplikasi buatan orang lain tanpa diubah, termasuk isi dari luar seperti RSS dan email | Satu aplikasi dokumen buatan orang lain berjalan dengan batbut | W4 |
+| W6 | WhatsApp | Pesan, suara, dan gambar berfungsi tanpa mengubah aplikasinya, dengan memori yang terukur lebih kecil | 8 dan W5 |
+
+WhatsApp adalah tujuan terjauh dan belum punya tanggal: ia butuh WebAssembly, worker, IndexedDB, WebCrypto, WebSocket,
+suara, dan kamera. Sampai W4 selesai, WebView2 masih lebih aman dan lebih tahan crash daripada batbut di dalam aplikasi.
 
 ## Seberapa ringan
 
