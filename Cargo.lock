@@ -92,6 +92,7 @@ dependencies = [
  "cssparser",
  "html5ever",
  "softbuffer",
+ "unicode-script",
  "winit",
 ]
 

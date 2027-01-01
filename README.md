@@ -30,6 +30,8 @@ Atau jalankan dari kode sumber:
 cargo run -- tests/pages/styled.html
 ```
 
+Scroll dengan roda mouse, panah, Page Up/Down, spasi, Home, dan End.
+
 Keamanannya belum lengkap: jangan dipakai untuk login atau perbankan sebelum
 tahap 7 selesai, karena belum ada sandbox.
 
@@ -40,7 +42,7 @@ tahap 7 selesai, karena belum ada sandbox.
 | 1 | HTML lokal → DOM → layout blok → jendela | Judul dan paragraf tampil | Selesai (v0.1.0) |
 | 2 | Cascade CSS, box model, teks inline | Artikel sederhana tampil rapi | Selesai (v0.2.0) |
 | 3 | HTTP/HTTPS, gambar, cache | Bisa membuka `example.com` | Berikutnya |
-| 4 | Scroll, klik link, riwayat, form | Bisa menjelajah antarhalaman | |
+| 4 | Klik link, riwayat, form (scroll sudah jadi lebih dulu) | Bisa menjelajah antarhalaman | |
 | 5 | Flexbox, tabel, position, grid | Wikipedia terbaca baik | |
 | 6 | QuickJS, API DOM, event loop | Situs dengan JavaScript ringan berfungsi | |
 | 7 | Tab, proses terpisah, sandbox | Satu tab crash, yang lain tetap hidup | |
@@ -53,7 +55,7 @@ Setiap tahap harus menjaga kedua janji, ringan dan aman:
 | 1 | Node DOM ringkas, CPU 0% saat diam | HTML rusak atau bersarang sangat dalam tidak membuat crash |
 | 2 | Style dipakai bersama, 8 byte per glyph | Ukuran font dibatasi, waktu pencocokan selector tidak bisa meledak |
 | 3 | Gambar di-decode sesuai ukuran tampil | TLS lewat `rustls`, sertifikat selalu diperiksa |
-| 4 | Hanya bagian yang terlihat yang digambar | Alamat asli situs selalu terlihat, peringatan saat form dikirim tanpa HTTPS |
+| 4 | Hanya sampai sedikit di bawah layar yang dihitung, hanya yang terlihat yang digambar (sudah jadi) | Alamat asli situs selalu terlihat, peringatan saat form dikirim tanpa HTTPS |
 | 5 | Hanya bagian yang berubah yang dihitung ulang | Batas ukuran dan kedalaman layout |
 | 6 | QuickJS tanpa JIT, hemat memori | Batas memori dan waktu untuk setiap script |
 | 7 | Tab lama dibekukan lalu dibuang sesuai anggaran memori | Setiap tab di proses terpisah dengan sandbox |

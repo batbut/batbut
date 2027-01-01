@@ -1,42 +1,83 @@
 //! Draws a [`Layout`] into a pixel buffer.
 
-use cosmic_text::{Color, FontSystem, SwashCache};
+use cosmic_text::{Color, SwashCache};
 
+use crate::fonts::Fonts;
 use crate::layout::{Layout, Rect};
 
 const WHITE: u32 = 0x00FF_FFFF;
 
-/// Paints the top of the document over all of `pixels`: rows of `width` pixels,
-/// each `0x00RRGGBB`. Lines below the buffer are skipped.
+/// In CSS pixels.
+const SCROLLBAR_WIDTH: f32 = 6.0;
+const SCROLLBAR_MIN_HEIGHT: f32 = 24.0;
+const SCROLLBAR_COLOR: Color = Color::rgba(128, 128, 128, 160);
+
+/// Images of this many glyphs are kept for the next time, which is plenty for
+/// a screen full of text and takes at most a few megabytes.
+const MAX_GLYPH_IMAGES: usize = 4096;
+
+/// Paints what is visible after scrolling down `scroll` pixels over all of
+/// `pixels`: rows of `width` pixels, each `0x00RRGGBB`.
 pub fn paint(
     layout: &Layout,
-    fonts: &mut FontSystem,
+    fonts: &mut Fonts,
     glyph_images: &mut SwashCache,
     pixels: &mut [u32],
     width: u32,
+    scroll: u32,
 ) {
+    if glyph_images.image_cache.len() > MAX_GLYPH_IMAGES {
+        glyph_images.image_cache.clear();
+    }
+    let scroll = scroll as i32;
     pixels.fill(blend(WHITE, layout.background));
     for rect in &layout.rects {
-        fill(pixels, width, rect);
+        fill(
+            pixels,
+            width,
+            &Rect {
+                top: rect.top - scroll,
+                bottom: rect.bottom - scroll,
+                ..*rect
+            },
+        );
     }
 
     let width = width as usize;
     let height = pixels.len() / width;
-    for line in layout.lines.iter().take_while(|l| l.top < height as f32) {
-        for run in layout.runs(line) {
-            for &glyph in layout.glyphs(run) {
-                let (key, left, baseline) = run.image(glyph);
-                glyph_images.with_pixels(fonts, key, run.color, |x, y, color| {
-                    // Negative positions wrap to huge ones, so one check covers both edges.
-                    let (x, y) = ((left + x) as usize, (baseline + y) as usize);
-                    if x < width && y < height {
-                        let pixel = &mut pixels[y * width + x];
-                        *pixel = blend(*pixel, fade(color, run.color.a()));
-                    }
-                });
-            }
+    let (top, bottom) = (scroll as f32, scroll as f32 + height as f32);
+    for run in layout.runs.iter().filter(|r| r.is_between(top, bottom)) {
+        for &glyph in layout.glyphs(run) {
+            let (key, left, baseline) = run.image(glyph);
+            glyph_images.with_pixels(fonts.system(), key, run.color, |x, y, color| {
+                // Negative positions wrap to huge ones, so one check covers both edges.
+                let (x, y) = ((left + x) as usize, (baseline - scroll + y) as usize);
+                if x < width && y < height {
+                    let pixel = &mut pixels[y * width + x];
+                    *pixel = blend(*pixel, fade(color, run.color.a()));
+                }
+            });
         }
     }
+}
+
+/// Shows on the right edge which part of a page of `page_height` is visible.
+pub fn paint_scrollbar(pixels: &mut [u32], width: u32, scroll: u32, page_height: f32, scale: f32) {
+    let height = pixels.len() as f32 / width as f32;
+    if page_height <= height {
+        return;
+    }
+    let length = (height * height / page_height).max(SCROLLBAR_MIN_HEIGHT * scale);
+    let part = scroll as f32 / (page_height - height);
+    let top = (height - length).max(0.0) * part.min(1.0);
+    let thumb = Rect {
+        left: width as i32 - (SCROLLBAR_WIDTH * scale) as i32,
+        top: top as i32,
+        right: width as i32,
+        bottom: (top + length) as i32,
+        color: SCROLLBAR_COLOR,
+    };
+    fill(pixels, width, &thumb);
 }
 
 fn fill(pixels: &mut [u32], width: u32, rect: &Rect) {

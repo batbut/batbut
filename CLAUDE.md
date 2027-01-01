@@ -51,19 +51,28 @@ tahap ada di `README.md`.
 ## Kode
 
 Alur: `html.rs` → `dom.rs` → `style.rs` → `layout.rs` → `paint.rs` → `window.rs`.
-CSS dibaca `css.rs`, selector dicocokkan `selector.rs`, dan gaya bawaan browser
-ada di `ua.css`.
+CSS dibaca `css.rs`, selector dicocokkan `selector.rs`, font diatur `fonts.rs`, dan
+gaya bawaan browser ada di `ua.css`.
 
 - Jalankan: `cargo run -- tests/pages/styled.html`.
 - Menambah properti CSS: `Property`, `Declaration`, dan `longhand` di `css.rs`,
   lalu `Style` dan `compute` di `style.rs`.
 - Tes layout (`tests/rendering.rs`) memakai font Ahem yang tiap glyph-nya kotak
   1em, jadi posisi bisa diperiksa persis tanpa bergantung pada font sistem.
+- `Layout` berhenti sedikit di bawah layar dan dilanjutkan dengan `extend_to` saat
+  di-scroll. Jaga supaya hanya menambah dari atas ke bawah: yang sudah terlihat
+  tidak boleh bergeser.
+- Teks hanya memakai font yang didaftarkan lewat `Fonts::prepare` dan
+  `add_fallbacks`. Jangan daftarkan semua font sistem: library teks membuka semuanya
+  untuk setiap gaya baru (25-35 ms per gaya).
 - Telusuri DOM dengan loop, bukan rekursi, supaya halaman yang bersarang sangat
   dalam tidak membuat stack overflow.
 - Build rilis lambat karena LTO; untuk kerja harian cukup build debug.
 
 ## Tahapan
+
+Hasil riset, desain, eksperimen, dan naskah artikel disimpan di repo terpisah:
+`git@github.com:batbut/riset.git`.
 
 Daftar tahap dan statusnya ada di `README.md`. Perbarui di sana setiap kali satu
 tahap selesai, termasuk bagian "Yang sudah didukung", dan naikkan versi minor
@@ -74,8 +83,8 @@ Batasan yang sudah diketahui:
 - CSS yang belum didukung tercantum di `README.md`. Aturan `@` dilewati utuh.
 - Flex, grid, dan tabel masih ditumpuk sebagai blok biasa (tahap 5).
 - `<sub>` dan `<sup>` tidak menambah tinggi baris seperti di Chromium.
-- Halaman belum bisa di-scroll (tahap 4).
-- Seluruh halaman di-layout sekaligus. HTML 1,2 MB memakai sekitar 21 MB dan
-  1,3 detik CPU, hampir semuanya untuk pembentukan teks. Layout bertahap per
-  layar adalah penghematan berikutnya yang paling besar.
+- Style masih dihitung untuk seluruh halaman di awal.
+- Setiap start mengindeks semua font sistem (sekitar 60 ms CPU di Windows). Indeks
+  yang disimpan di disk adalah penghematan berikutnya.
+- Tombol End menata sisa halaman sekaligus: HTML 1,2 MB butuh sekitar 1,4 detik.
 - `html5ever` melambat kuadratik pada elemen yang bersarang ribuan tingkat.

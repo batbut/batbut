@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use cosmic_text::{Color, FontSystem};
+use cosmic_text::Color;
 use html5ever::{LocalName, local_name, ns};
 
 use crate::css::{
@@ -15,6 +15,7 @@ use crate::css::{
     ListStyle, Property, Side, TextAlign, TextDecoration, VerticalAlign, WhiteSpace, Wide,
 };
 use crate::dom::{Dom, Element, NodeData, NodeId};
+use crate::fonts::Fonts;
 use crate::selector::{Key, Selector};
 
 /// Keeps a page from asking for glyphs that take gigabytes to draw.
@@ -185,7 +186,7 @@ pub struct Styles {
 
 impl Styles {
     /// Applies the built-in stylesheet, every `<style>` and all `style` attributes.
-    pub fn new(dom: &Dom, fonts: &FontSystem) -> Self {
+    pub fn new(dom: &Dom, fonts: &Fonts) -> Self {
         let mut cascade = Cascade::new(dom, fonts);
         let mut ids = vec![0; dom.len()];
         let mut next = Some(Dom::DOCUMENT);
@@ -217,7 +218,7 @@ impl Styles {
 }
 
 struct Cascade<'a> {
-    fonts: &'a FontSystem,
+    fonts: &'a Fonts,
     /// Font families looked up so far, `None` if not installed.
     families: HashMap<FontFamily, Option<FontFamily>>,
     rules: RuleSet,
@@ -229,7 +230,7 @@ struct Cascade<'a> {
 }
 
 impl<'a> Cascade<'a> {
-    fn new(dom: &Dom, fonts: &'a FontSystem) -> Self {
+    fn new(dom: &Dom, fonts: &'a Fonts) -> Self {
         let mut rules = RuleSet::default();
         rules.add(css::parse_stylesheet(include_str!("ua.css")), false);
 
@@ -284,7 +285,7 @@ impl<'a> Cascade<'a> {
                 families.iter().find_map(|family| {
                     self.families
                         .entry(family.clone())
-                        .or_insert_with(|| installed(self.fonts, family))
+                        .or_insert_with(|| self.fonts.find(family))
                         .clone()
                 })
             },
@@ -306,19 +307,6 @@ impl<'a> Cascade<'a> {
 fn applies_to_screen(element: &Element) -> bool {
     let media = element.attribute(&local_name!("media")).unwrap_or_default();
     ["", "all", "screen"].contains(&media.trim())
-}
-
-/// Looks up a font family, ignoring case in its name.
-fn installed(fonts: &FontSystem, family: &FontFamily) -> Option<FontFamily> {
-    let FontFamily::Named(wanted) = family else {
-        return Some(family.clone());
-    };
-    fonts
-        .db()
-        .faces()
-        .flat_map(|face| &face.families)
-        .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
-        .map(|(name, _)| FontFamily::Named(name.as_str().into()))
 }
 
 /// Applies `blocks`, least important first, on top of what `parent` passes on.
@@ -558,7 +546,7 @@ mod tests {
     use cosmic_text::fontdb;
 
     fn styles(page: &str) -> (Dom, Styles) {
-        let fonts = FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new());
+        let fonts = Fonts::new("en-US".into(), fontdb::Database::new());
         let dom = html::parse(page.as_bytes()).unwrap();
         let styles = Styles::new(&dom, &fonts);
         (dom, styles)

@@ -1,24 +1,26 @@
 //! Lays out and paints pages with the Ahem font, where every glyph is a square
 //! of 1em. At the default font size that makes a character 16 pixels wide.
 
+use batbut::css::FontFamily;
 use batbut::dom::{Dom, Element, NodeData};
+use batbut::fonts::Fonts;
 use batbut::layout::{Layout, Rect, layout};
 use batbut::style::Styles;
 use batbut::{html, paint};
-use cosmic_text::{Color, FontSystem, SwashCache, fontdb};
+use cosmic_text::{Color, SwashCache, fontdb};
 use html5ever::{QualName, local_name, ns};
 
 const EM: i32 = 16;
 const RED: Color = Color::rgb(255, 0, 0);
 const BLUE: Color = Color::rgb(0, 0, 255);
 
-fn ahem() -> FontSystem {
+fn ahem() -> Fonts {
     let mut db = fontdb::Database::new();
     db.load_font_data(include_bytes!("fonts/Ahem.ttf").to_vec());
     db.set_serif_family("Ahem");
     db.set_sans_serif_family("Ahem");
     db.set_monospace_family("Ahem");
-    FontSystem::new_with_locale_and_db("en-US".into(), db)
+    Fonts::new("en-US".into(), db)
 }
 
 fn lay_out(page: &str, width: u32, scale: f32) -> Layout {
@@ -53,8 +55,12 @@ fn rects(page: &str, width: u32) -> Vec<([i32; 4], Color)> {
     layout.rects.iter().map(rect).collect()
 }
 
-/// Paints a page and returns the color of every pixel.
+/// Paints the top of a page and returns the color of every pixel.
 fn pixels(page: &str, width: u32, height: u32) -> Vec<u32> {
+    scrolled_pixels(page, width, height, 0)
+}
+
+fn scrolled_pixels(page: &str, width: u32, height: u32, scroll: u32) -> Vec<u32> {
     let mut fonts = ahem();
     let dom = html::parse(page.as_bytes()).unwrap();
     let styles = Styles::new(&dom, &fonts);
@@ -66,6 +72,7 @@ fn pixels(page: &str, width: u32, height: u32) -> Vec<u32> {
         &mut SwashCache::new(),
         &mut pixels,
         width,
+        scroll,
     );
     pixels
 }
@@ -370,4 +377,150 @@ fn page_background_covers_the_window() {
 fn painting_clips_to_the_buffer() {
     let pixels = pixels("<p>XXXXXXXXXX<p>X<p>X<p>X", 20, 20);
     assert!(pixels.contains(&0));
+}
+
+/// A page with something of everything that layout has to keep track of.
+fn long_page() -> String {
+    let section = "<section style='border: 1px solid; margin: 5px'><h2>aa</h2>\
+        <p>bb <b>cc</b> dd ee ff gg</p><ol start=3><li>hh<li>ii</ol>\
+        <pre>jj\nkk</pre></section>";
+    format!("<body style='background: red'>{}", section.repeat(50))
+}
+
+#[test]
+fn layout_stops_below_what_is_needed() {
+    let (mut fonts, page) = (ahem(), long_page());
+    let dom = html::parse(page.as_bytes()).unwrap();
+    let styles = Styles::new(&dom, &fonts);
+    let whole = layout(&dom, &styles, &mut fonts, 200, 1.0);
+
+    let mut partial = Layout::new(&dom, &styles, 200, 1.0);
+    partial.extend_to(&dom, &styles, &mut fonts, 1000.0);
+    assert!(!partial.is_complete());
+    assert!(partial.height >= 1000.0 && partial.height < 1200.0);
+    // Every section is the same, so the guess should be good.
+    let estimate = partial.estimated_height(&dom) / whole.height;
+    assert!((0.9..1.1).contains(&estimate), "{estimate}");
+
+    // The last section is not finished, but already has its borders.
+    let bottom = partial.rects.iter().map(|rect| rect.bottom).max();
+    assert_eq!(bottom, Some(partial.height.round() as i32));
+}
+
+#[test]
+fn layout_in_steps_gives_the_same_result() {
+    let (mut fonts, page) = (ahem(), long_page());
+    let dom = html::parse(page.as_bytes()).unwrap();
+    let styles = Styles::new(&dom, &fonts);
+    let whole = layout(&dom, &styles, &mut fonts, 200, 1.0);
+
+    let mut stepwise = Layout::new(&dom, &styles, 200, 1.0);
+    let mut bottom = 0.0;
+    while !stepwise.is_complete() {
+        bottom += 10.0;
+        stepwise.extend_to(&dom, &styles, &mut fonts, bottom);
+    }
+    assert_eq!(stepwise.height, whole.height);
+    assert_eq!(stepwise.rects, whole.rects);
+    assert_eq!(
+        format!("{:?}", stepwise.lines),
+        format!("{:?}", whole.lines)
+    );
+    assert_eq!(format!("{:?}", stepwise.runs), format!("{:?}", whole.runs));
+}
+
+#[test]
+fn preformatted_text_keeps_empty_lines() {
+    assert_eq!(lines("<pre>a\n\nb</pre>", 800).len(), 3);
+    assert_eq!(lines("<pre>a\n\n</pre>", 800).len(), 2);
+    assert_eq!(lines("<pre>a\n</pre>", 800).len(), 1);
+}
+
+#[test]
+fn long_preformatted_text_is_laid_out_in_pieces() {
+    let line = "a".repeat(99);
+    let page = format!(
+        "<pre style='margin: 0'>{}</pre>",
+        format!("{line}\n\n").repeat(100)
+    );
+    let lines = lines(&page, 800);
+    assert_eq!(lines.len(), 200);
+    assert_eq!((lines[0], lines[1]), ((8, 99), (0, 0)));
+    assert_eq!((lines[198], lines[199]), ((8, 99), (0, 0)));
+}
+
+#[test]
+fn position_survives_a_change_of_width() {
+    let (mut fonts, page) = (ahem(), long_page());
+    let dom = html::parse(page.as_bytes()).unwrap();
+    let styles = Styles::new(&dom, &fonts);
+    let wide = layout(&dom, &styles, &mut fonts, 800, 1.0);
+    let narrow = layout(&dom, &styles, &mut fonts, 150, 1.0);
+
+    for top in [0.0, 5.0, 1234.0] {
+        let mut target = Layout::new(&dom, &styles, 150, 1.0);
+        let moved = target.find(&dom, &styles, &mut fonts, wide.anchor(top));
+        assert!(!target.is_complete());
+        assert_eq!(moved == 0.0, top == 0.0);
+
+        let mut target = Layout::new(&dom, &styles, 800, 1.0);
+        let back = target.find(&dom, &styles, &mut fonts, narrow.anchor(moved));
+        assert_close(&[back], &[top]);
+    }
+}
+
+#[test]
+fn scrolling_moves_everything_up() {
+    let page = long_page();
+    let whole = pixels(&page, 200, 900);
+    let scrolled = scrolled_pixels(&page, 200, 300, 517);
+    assert!(scrolled == whole[200 * 517..200 * 817]);
+}
+
+#[test]
+fn scrollbar_shows_the_visible_part() {
+    let bar = |scroll, page_height| {
+        let mut pixels = vec![0; 100 * 100];
+        paint::paint_scrollbar(&mut pixels, 100, scroll, page_height, 1.0);
+        let rows: Vec<_> = (0..100).filter(|row| pixels[row * 100 + 99] != 0).collect();
+        rows.first().copied().zip(rows.last().copied())
+    };
+    assert_eq!(bar(0, 100.0), None);
+    assert_eq!(bar(0, 200.0), Some((0, 49)));
+    assert_eq!(bar(100, 200.0), Some((50, 99)));
+    // Still visible on a very long page.
+    assert_eq!(bar(1_000_000 - 100, 1_000_000.0), Some((76, 99)));
+}
+
+#[test]
+fn only_fonts_in_use_are_opened() {
+    let mut db = fontdb::Database::new();
+    db.load_font_data(include_bytes!("fonts/Ahem.ttf").to_vec());
+    let ahem = db.faces().next().unwrap().clone();
+    for name in ["Other", "Another"] {
+        let mut face = ahem.clone();
+        face.families[0].0 = name.into();
+        db.push_face_info(face);
+    }
+    db.set_serif_family("Ahem");
+    let mut fonts = Fonts::new("en-US".into(), db);
+    let mut in_use = |page: &str| {
+        let dom = html::parse(page.as_bytes()).unwrap();
+        let styles = Styles::new(&dom, &fonts);
+        layout(&dom, &styles, &mut fonts, 800, 1.0);
+        fonts.system().db().len()
+    };
+    assert_eq!(in_use("<p style='font-family: Other'></p>a<b>b</b>"), 1);
+    assert_eq!(in_use("<p style='font-family: other'>a</p>"), 2);
+    assert_eq!(in_use("<p style='font-family: other'>a</p>"), 2);
+}
+
+#[test]
+fn fallback_fonts_are_found_by_character() {
+    let mut fonts = ahem();
+    assert!(!fonts.add_fallbacks(['\u{10FFFF}'].into_iter()));
+    assert!(fonts.add_fallbacks(['a'].into_iter()));
+    // It is in use now, so there is nothing to gain from trying again.
+    assert!(!fonts.add_fallbacks(['a', 'b'].into_iter()));
+    assert!(fonts.find(&FontFamily::Named("AHEM".into())).is_some());
 }

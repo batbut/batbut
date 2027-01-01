@@ -2,23 +2,34 @@
 //!
 //! Blocks are stacked from top to bottom. The text between two block boundaries
 //! is one paragraph, wrapped to the width of the block it is in.
+//!
+//! Shaping text is by far the most expensive step of showing a page, and most of
+//! a long page is never looked at. So layout stops below what is visible, and
+//! picks up from there when needed.
 
 use std::ops::Range;
 
 use cosmic_text::{
-    Align, Attrs, Buffer, CacheKey, CacheKeyFlags, Color, Family, FontSystem, LayoutGlyph, Metrics,
-    Shaping, Weight, Wrap, fontdb,
+    Align, Attrs, Buffer, CacheKey, CacheKeyFlags, Color, Family, LayoutGlyph, Metrics, Shaping,
+    Weight, Wrap, fontdb,
 };
 use html5ever::local_name;
 
 use crate::css::{Display, FontFamily, ListStyle, Side, TextAlign, TextDecoration};
 use crate::dom::{Dom, Element, NodeData, NodeId};
+use crate::fonts::Fonts;
 use crate::style::{Length, Style, Styles};
 
-/// A laid out document, in device pixels. Only what painting needs is kept;
-/// the much larger shaping results are dropped paragraph by paragraph.
+/// Text that keeps its line breaks is laid out in pieces of about this many
+/// bytes, because shaping results take a hundred times the memory of the text.
+const MAX_PIECE: usize = 4096;
+
+/// A document laid out from the top down to some point, in device pixels. Only
+/// what painting needs is kept; the much larger shaping results are dropped
+/// paragraph by paragraph.
 #[derive(Debug)]
 pub struct Layout {
+    /// Of the part that is laid out.
     pub height: f32,
     /// Color behind everything, also where there is no content.
     pub background: Color,
@@ -26,8 +37,19 @@ pub struct Layout {
     pub rects: Vec<Rect>,
     /// From top to bottom.
     pub lines: Vec<Line>,
-    runs: Vec<Run>,
+    pub runs: Vec<Run>,
     glyphs: Vec<Glyph>,
+    /// Where each paragraph starts. The first one is the top of the page.
+    paragraphs: Vec<f32>,
+    position: Position,
+}
+
+/// A place on the page that does not depend on its width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    paragraph: usize,
+    /// How far into the paragraph. 1.0 is the start of the next one.
+    part: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,6 +100,12 @@ impl Layout {
 }
 
 impl Run {
+    /// Whether any of it can be between `top` and `bottom`. Glyphs can be far
+    /// taller than their line, so this looks at the font size instead.
+    pub fn is_between(&self, top: f32, bottom: f32) -> bool {
+        self.baseline + self.size > top && self.baseline - 2.0 * self.size < bottom
+    }
+
     /// Which image to draw for a glyph, and at which pixel.
     pub fn image(&self, glyph: Glyph) -> (CacheKey, i32, i32) {
         let position = (glyph.x, self.baseline);
@@ -92,40 +120,19 @@ impl Run {
     }
 }
 
-/// Lays out `dom` for a viewport of `width` device pixels, with `scale` device
-/// pixels per CSS pixel.
-pub fn layout(
-    dom: &Dom,
-    styles: &Styles,
-    fonts: &mut FontSystem,
-    width: u32,
-    scale: f32,
-) -> Layout {
-    let initial = Style::INITIAL;
-    let canvas = canvas(dom, styles);
-    let mut flow = Flow {
-        dom,
-        styles,
-        fonts,
-        buffer: Buffer::new_empty(Metrics::new(1.0, 1.0)),
-        scale,
-        canvas,
-        blocks: vec![Block {
-            node: Dom::DOCUMENT,
-            style: &initial,
-            outer: (0.0, width as f32),
-            x: 0.0,
-            width: width as f32,
-            top: Some(0.0),
-            rects: 0,
-            next_ordinal: 1,
-            marker: None,
-        }],
-        text: String::new(),
-        spans: Vec::new(),
-        pending_space: false,
-        margin: Margin::default(),
-        layout: Layout {
+/// Lays out all of `dom` for a viewport of `width` device pixels, with `scale`
+/// device pixels per CSS pixel.
+pub fn layout(dom: &Dom, styles: &Styles, fonts: &mut Fonts, width: u32, scale: f32) -> Layout {
+    let mut layout = Layout::new(dom, styles, width, scale);
+    layout.extend_to(dom, styles, fonts, f32::INFINITY);
+    layout
+}
+
+impl Layout {
+    /// A layout that still has to be extended to show anything.
+    pub fn new(dom: &Dom, styles: &Styles, width: u32, scale: f32) -> Self {
+        let canvas = canvas(dom, styles);
+        Self {
             height: 0.0,
             background: canvas.map_or(Color::rgba(0, 0, 0, 0), |node| {
                 styles.get(node).background_color
@@ -134,38 +141,109 @@ pub fn layout(
             lines: Vec::new(),
             runs: Vec::new(),
             glyphs: Vec::new(),
-        },
-    };
-
-    // A loop rather than recursion: nesting depth is up to the page, and must
-    // not be able to overflow the stack.
-    let mut node = Dom::DOCUMENT;
-    'document: loop {
-        let enter = flow.open(node);
-        if let Some(child) = dom.node(node).first_child.filter(|_| enter) {
-            node = child;
-            continue;
-        }
-        loop {
-            flow.close(node);
-            if let Some(next) = dom.node(node).next_sibling {
-                node = next;
-                break;
-            }
-            match dom.node(node).parent {
-                Some(parent) => node = parent,
-                None => break 'document,
-            }
+            paragraphs: vec![0.0],
+            position: Position {
+                next: Some(Dom::DOCUMENT),
+                scale,
+                canvas,
+                blocks: vec![Block {
+                    node: Dom::DOCUMENT,
+                    outer: (0.0, width as f32),
+                    x: 0.0,
+                    width: width as f32,
+                    top: Some(0.0),
+                    rects: 0,
+                    next_ordinal: 1,
+                    marker: None,
+                }],
+                text: String::new(),
+                spans: Vec::new(),
+                pending_space: false,
+                margin: Margin::default(),
+            },
         }
     }
 
-    let mut layout = flow.layout;
-    layout.height += flow.margin.size();
-    layout.rects.shrink_to_fit();
-    layout.lines.shrink_to_fit();
-    layout.runs.shrink_to_fit();
-    layout.glyphs.shrink_to_fit();
-    layout
+    /// Lays out everything above `bottom`, unless that is already done. `dom` and
+    /// `styles` must be the same every time.
+    pub fn extend_to(&mut self, dom: &Dom, styles: &Styles, fonts: &mut Fonts, bottom: f32) {
+        self.extend_while(dom, styles, fonts, |layout| layout.height < bottom);
+    }
+
+    /// Returns where `anchor` is, after laying out everything above it.
+    pub fn find(&mut self, dom: &Dom, styles: &Styles, fonts: &mut Fonts, anchor: Anchor) -> f32 {
+        self.extend_while(dom, styles, fonts, |layout| {
+            layout.paragraphs.len() <= anchor.paragraph + 1
+        });
+        let paragraph = self.paragraph(anchor.paragraph);
+        paragraph.start + anchor.part * (paragraph.end - paragraph.start)
+    }
+
+    /// What to remember to get back to `top` in a layout with another width.
+    pub fn anchor(&self, top: f32) -> Anchor {
+        let above = self.paragraphs.iter().take_while(|&&start| start <= top);
+        let index = above.count().max(1) - 1;
+        let paragraph = self.paragraph(index);
+        let height = (paragraph.end - paragraph.start).max(1.0);
+        Anchor {
+            paragraph: index,
+            part: (top - paragraph.start) / height,
+        }
+    }
+
+    /// From where to where a paragraph goes, including the space after it.
+    fn paragraph(&self, index: usize) -> Range<f32> {
+        let start = |index| self.paragraphs.get(index).copied();
+        start(index).unwrap_or(self.height)..start(index + 1).unwrap_or(self.height)
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.position.next.is_none()
+    }
+
+    /// The height of the whole document. The part that is not laid out yet is
+    /// taken to be like the part that is.
+    pub fn estimated_height(&self, dom: &Dom) -> f32 {
+        match self.position.next {
+            // Nodes are numbered in the order they appear.
+            Some(next) => self.height * dom.len() as f32 / next.index().max(1) as f32,
+            None => self.height,
+        }
+    }
+
+    fn extend_while(
+        &mut self,
+        dom: &Dom,
+        styles: &Styles,
+        fonts: &mut Fonts,
+        wanted: impl Fn(&Self) -> bool,
+    ) {
+        if self.is_complete() || !wanted(self) {
+            return;
+        }
+        let mut flow = Flow {
+            dom,
+            styles,
+            fonts,
+            buffer: Buffer::new_empty(Metrics::new(1.0, 1.0)),
+            layout: self,
+        };
+        while let Some(node) = flow.layout.position.next
+            && wanted(flow.layout)
+        {
+            flow.step(node);
+        }
+        flow.show_open_blocks();
+
+        if self.is_complete() {
+            self.height += std::mem::take(&mut self.position.margin).size();
+            self.rects.shrink_to_fit();
+            self.lines.shrink_to_fit();
+            self.runs.shrink_to_fit();
+            self.glyphs.shrink_to_fit();
+            self.paragraphs.shrink_to_fit();
+        }
+    }
 }
 
 /// The element whose background covers the whole window: `<html>` if it has
@@ -189,28 +267,36 @@ fn canvas(dom: &Dom, styles: &Styles) -> Option<NodeId> {
     })
 }
 
+/// Layout in progress.
 struct Flow<'a> {
     dom: &'a Dom,
     styles: &'a Styles,
-    fonts: &'a mut FontSystem,
+    fonts: &'a mut Fonts,
     buffer: Buffer,
+    layout: &'a mut Layout,
+}
+
+/// How far layout got, and what it needs to continue.
+#[derive(Debug)]
+struct Position {
+    /// `None` once everything is laid out.
+    next: Option<NodeId>,
     scale: f32,
     canvas: Option<NodeId>,
     /// The blocks around the current position, innermost last.
-    blocks: Vec<Block<'a>>,
+    blocks: Vec<Block>,
     /// Text seen since the last block boundary.
     text: String,
-    spans: Vec<Span<'a>>,
+    spans: Vec<Span>,
     /// Whether `text` ends with a space that goes away at the end of a line.
     pending_space: bool,
     /// Space owed before the next content.
     margin: Margin,
-    layout: Layout,
 }
 
-struct Block<'a> {
+#[derive(Debug)]
+struct Block {
     node: NodeId,
-    style: &'a Style,
     /// Left edge and width including padding and border.
     outer: (f32, f32),
     /// Left edge and width of the content.
@@ -228,15 +314,17 @@ struct Block<'a> {
 }
 
 /// Part of a paragraph in one style. It starts where the one before it ends.
-struct Span<'a> {
+#[derive(Debug)]
+struct Span {
     end: usize,
-    style: &'a Style,
+    /// An element with the style of this text.
+    element: NodeId,
     /// Background of the inline elements around the text.
     background: Option<Color>,
 }
 
 /// Margins that touch overlap instead of adding up.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Margin {
     positive: f32,
     negative: f32,
@@ -254,8 +342,35 @@ impl Margin {
 }
 
 impl<'a> Flow<'a> {
-    fn block(&mut self) -> &mut Block<'a> {
-        self.blocks.last_mut().expect("the document stays open")
+    fn block(&mut self) -> &mut Block {
+        let blocks = &mut self.layout.position.blocks;
+        blocks.last_mut().expect("the document stays open")
+    }
+
+    /// Lays out `node`, and ends everything that ends with it.
+    fn step(&mut self, mut node: NodeId) {
+        let enter = self.open(node);
+        // A loop rather than recursion: nesting depth is up to the page, and must
+        // not be able to overflow the stack.
+        self.layout.position.next = self.dom.node(node).first_child.filter(|_| enter);
+        while self.layout.position.next.is_none() {
+            self.close(node);
+            self.layout.position.next = self.dom.node(node).next_sibling;
+            match self.dom.node(node).parent {
+                Some(parent) => node = parent,
+                None => break,
+            }
+        }
+    }
+
+    /// Lets the background and borders of blocks that are still open reach down
+    /// to where layout stopped.
+    fn show_open_blocks(&mut self) {
+        for i in 0..self.layout.position.blocks.len() {
+            if self.layout.position.blocks[i].top.is_some() {
+                self.fill_rects(i);
+            }
+        }
     }
 
     /// Returns whether the children of `node` should be laid out.
@@ -271,7 +386,8 @@ impl<'a> Flow<'a> {
         };
         let style = self.styles.get(node);
         if style.display != Display::None && element.name.local == local_name!("br") {
-            self.push_line_break(style);
+            self.push_newline();
+            self.end_span(node);
             return false;
         }
         match style.display {
@@ -287,7 +403,8 @@ impl<'a> Flow<'a> {
     fn open_block(&mut self, node: NodeId, element: &Element, style: &'a Style) {
         self.finish_paragraph();
 
-        let scale = self.scale;
+        let scale = self.layout.position.scale;
+        let rects = self.layout.rects.len();
         let parent = self.block();
         let resolve = |length| match length {
             Length::Px(px) => px * scale,
@@ -346,16 +463,15 @@ impl<'a> Flow<'a> {
 
         let block = Block {
             node,
-            style,
             outer: (left, width + edges),
             x: left + border(Side::Left) + padding_left,
             width,
             top: None,
-            rects: self.layout.rects.len(),
+            rects,
             next_ordinal: start.unwrap_or(1),
             marker,
         };
-        self.blocks.push(block);
+        self.layout.position.blocks.push(block);
 
         // Parents are painted before their children, so the place for this
         // block's rects is taken now and filled in once its height is known.
@@ -371,7 +487,7 @@ impl<'a> Flow<'a> {
             count,
         ));
 
-        self.margin.add(margin_top);
+        self.layout.position.margin.add(margin_top);
         let edge = border(Side::Top) + padding_top;
         if edge > 0.0 {
             self.commit_margin();
@@ -392,9 +508,10 @@ impl<'a> Flow<'a> {
             self.lay_out_paragraph();
         }
 
-        let style = self.block().style;
-        let containing_width = self.blocks[self.blocks.len() - 2].width;
-        let scale = self.scale;
+        let style = self.styles.get(node);
+        let scale = self.layout.position.scale;
+        let blocks = &self.layout.position.blocks;
+        let containing_width = blocks[blocks.len() - 2].width;
         let resolve = |length| match length {
             Length::Px(px) => px * scale,
             Length::Percent(part) => part * containing_width,
@@ -406,18 +523,19 @@ impl<'a> Flow<'a> {
             self.layout.height += edge;
         }
 
-        let block = self.blocks.pop().expect("checked above");
-        if let Some(top) = block.top {
-            self.fill_rects(&block, top);
+        if self.block().top.is_some() {
+            self.fill_rects(self.layout.position.blocks.len() - 1);
         }
-        self.margin
-            .add(style.margin[Side::Bottom as usize].map_or(0.0, resolve));
+        self.layout.position.blocks.pop();
+        let margin = style.margin[Side::Bottom as usize].map_or(0.0, resolve);
+        self.layout.position.margin.add(margin);
     }
 
     /// The background and borders that `node` has, as the side they are on.
     fn decorations(&self, node: NodeId, style: &'a Style) -> impl Iterator<Item = Option<Side>> {
-        let background =
-            (style.background_color.a() > 0 && self.canvas != Some(node)).then_some(None);
+        let background = (style.background_color.a() > 0
+            && self.layout.position.canvas != Some(node))
+        .then_some(None);
         let borders = Side::ALL
             .into_iter()
             .filter(|&side| style.border_width(side) > 0.0)
@@ -425,11 +543,14 @@ impl<'a> Flow<'a> {
         background.into_iter().chain(borders)
     }
 
-    fn fill_rects(&mut self, block: &Block<'a>, top: f32) {
-        let style = block.style;
+    /// Places the background and borders of the block at `index`, which has a top.
+    fn fill_rects(&mut self, index: usize) {
+        let block = &self.layout.position.blocks[index];
+        let style = self.styles.get(block.node);
+        let first = block.rects;
         let whole = Rect {
             left: block.outer.0.round() as i32,
-            top: top.round() as i32,
+            top: block.top.unwrap_or_default().round() as i32,
             right: (block.outer.0 + block.outer.1).round() as i32,
             bottom: self.layout.height.round() as i32,
             color: style.background_color,
@@ -438,7 +559,7 @@ impl<'a> Flow<'a> {
         for (i, side) in sides.into_iter().enumerate() {
             let mut rect = whole;
             if let Some(side) = side {
-                let width = border_width(style, side, self.scale) as i32;
+                let width = border_width(style, side, self.layout.position.scale) as i32;
                 rect.color = style.border_color(side);
                 match side {
                     Side::Top => rect.bottom = rect.top + width,
@@ -447,15 +568,16 @@ impl<'a> Flow<'a> {
                     Side::Left => rect.right = rect.left + width,
                 }
             }
-            self.layout.rects[block.rects + i] = rect;
+            self.layout.rects[first + i] = rect;
         }
     }
 
     /// Adds the margin collected so far, because content follows that it cannot
     /// collapse through. Returns where that content starts.
     fn commit_margin(&mut self) -> f32 {
-        self.layout.height += std::mem::take(&mut self.margin).size();
-        for block in self.blocks.iter_mut().rev() {
+        let position = &mut self.layout.position;
+        self.layout.height += std::mem::take(&mut position.margin).size();
+        for block in position.blocks.iter_mut().rev() {
             if block.top.is_some() {
                 break;
             }
@@ -472,87 +594,85 @@ impl<'a> Flow<'a> {
         }
 
         for c in text.chars() {
+            let position = &mut self.layout.position;
             if c == '\n' && style.white_space.keeps_newlines() {
                 self.push_newline();
+                if self.layout.position.text.len() > MAX_PIECE {
+                    self.end_span(parent);
+                    self.lay_out_paragraph();
+                }
             } else if c.is_ascii_whitespace() && style.white_space.collapses_spaces() {
-                let at_start = self.text.is_empty() || self.text.ends_with('\n');
-                if !at_start && !self.pending_space {
-                    self.text.push(' ');
-                    self.pending_space = true;
+                let at_start = position.text.is_empty() || position.text.ends_with('\n');
+                if !at_start && !position.pending_space {
+                    position.text.push(' ');
+                    position.pending_space = true;
                 }
             } else {
-                self.text.push(c);
-                self.pending_space = false;
+                position.text.push(c);
+                position.pending_space = false;
             }
         }
-        self.end_span(style, parent);
-    }
-
-    fn push_line_break(&mut self, style: &'a Style) {
-        self.push_newline();
-        let block = self.block().node;
-        self.end_span(style, block);
+        self.end_span(parent);
     }
 
     fn push_newline(&mut self) {
-        if std::mem::take(&mut self.pending_space) {
-            self.text.pop();
+        let position = &mut self.layout.position;
+        if std::mem::take(&mut position.pending_space) {
+            position.text.pop();
         }
-        self.text.push('\n');
+        position.text.push('\n');
     }
 
-    /// Marks the text since the previous span as being in `style`. `parent` is
-    /// the element the text is in.
-    fn end_span(&mut self, style: &'a Style, parent: NodeId) {
-        let end = self.text.len();
-        if end == self.spans.last().map_or(0, |span| span.end) {
+    /// Marks the text since the previous span as being directly in `element`.
+    fn end_span(&mut self, element: NodeId) {
+        let block = self.block().node;
+        let Position { text, spans, .. } = &mut self.layout.position;
+        let end = text.len();
+        if end == spans.last().map_or(0, |span| span.end) {
             return;
         }
 
-        let block = self.block().node;
         let mut background = None;
-        let mut node = parent;
+        let mut node = element;
         while node != block && background.is_none() {
             let color = self.styles.get(node).background_color;
             background = (color.a() > 0).then_some(color);
-            node = self
-                .dom
-                .node(node)
-                .parent
-                .expect("blocks contain their text");
+            let parent = self.dom.node(node).parent;
+            node = parent.expect("blocks contain their text");
         }
 
-        match self.spans.last_mut() {
-            Some(last) if std::ptr::eq(last.style, style) && last.background == background => {
+        let style = self.styles.get(element);
+        match spans.last_mut() {
+            Some(last)
+                if std::ptr::eq(self.styles.get(last.element), style)
+                    && last.background == background =>
+            {
                 last.end = end;
             }
-            _ => self.spans.push(Span {
+            _ => spans.push(Span {
                 end,
-                style,
+                element,
                 background,
             }),
         }
     }
 
     fn finish_paragraph(&mut self) {
-        if std::mem::take(&mut self.pending_space) {
-            self.text.pop();
+        let position = &mut self.layout.position;
+        if std::mem::take(&mut position.pending_space) {
+            position.text.pop();
         }
-        if !self.text.is_empty() {
+        if !position.text.is_empty() {
             self.lay_out_paragraph();
         }
     }
 
     fn lay_out_paragraph(&mut self) {
-        // A line break at the very end does not start another line.
-        if self.text.ends_with('\n') {
-            self.text.pop();
-        }
         let top = self.commit_margin();
-        let scale = self.scale;
-        let &mut Block {
-            style, x, width, ..
-        } = self.block();
+        self.layout.paragraphs.push(top);
+        let scale = self.layout.position.scale;
+        let &mut Block { node, x, width, .. } = self.block();
+        let style = self.styles.get(node);
 
         self.buffer
             .set_metrics_and_size(metrics(style, scale), Some(width), None);
@@ -561,65 +681,73 @@ impl<'a> Flow<'a> {
         } else {
             Wrap::None
         });
-        let mut start = 0;
-        let spans = self.spans.iter().enumerate().map(|(i, span)| {
-            // Spaces at the end may have been removed after the span was made.
-            let end = span.end.min(self.text.len());
-            let text = &self.text[start.min(end)..end];
-            start = end;
-            (text, attributes(span.style, scale).metadata(i))
-        });
-        self.buffer.set_rich_text(
-            spans,
-            &attributes(style, scale),
-            Shaping::Advanced,
-            match style.text_align {
-                TextAlign::Start => None,
-                TextAlign::Left => Some(Align::Left),
-                TextAlign::Right => Some(Align::Right),
-                TextAlign::Center => Some(Align::Center),
-                TextAlign::Justify => Some(Align::Justified),
-            },
+        let align = match style.text_align {
+            TextAlign::Start => None,
+            TextAlign::Left => Some(Align::Left),
+            TextAlign::Right => Some(Align::Right),
+            TextAlign::Center => Some(Align::Center),
+            TextAlign::Justify => Some(Align::Justified),
+        };
+        let Position { text, spans, .. } = &self.layout.position;
+        shape(
+            &mut self.buffer,
+            self.fonts,
+            self.styles,
+            style,
+            (text, spans),
+            align,
+            scale,
         );
-        self.buffer.shape_until_scroll(self.fonts, false);
 
         let first_baseline = self.buffer.layout_runs().next().map(|run| run.line_y);
         if let Some(baseline) = first_baseline {
             self.place_markers(top, top + baseline);
         }
-        self.layout.place(&self.buffer, &self.spans, x, top, scale);
-        self.text.clear();
-        self.spans.clear();
+        let spans = std::mem::take(&mut self.layout.position.spans);
+        self.layout
+            .place(&self.buffer, self.styles, &spans, x, top, scale);
+        self.layout.position.text.clear();
     }
 
     /// Puts the markers of list items that start here to the left of their first line.
     fn place_markers(&mut self, top: f32, baseline: f32) {
-        for block in &mut self.blocks {
+        let scale = self.layout.position.scale;
+        for i in 0..self.layout.position.blocks.len() {
+            let block = &mut self.layout.position.blocks[i];
             let Some(marker) = block.marker.take() else {
                 continue;
             };
-            let style = block.style;
-            let mut buffer = Buffer::new_empty(metrics(style, self.scale));
-            buffer.set_text(
-                &marker,
-                &attributes(style, self.scale),
-                Shaping::Advanced,
+            let (element, x) = (block.node, block.x);
+            let style = self.styles.get(element);
+            let spans = [Span {
+                end: marker.len(),
+                element,
+                background: None,
+            }];
+            let mut buffer = Buffer::new_empty(metrics(style, scale));
+            shape(
+                &mut buffer,
+                self.fonts,
+                self.styles,
+                style,
+                (&marker, &spans),
                 None,
+                scale,
             );
-            buffer.shape_until_scroll(self.fonts, false);
             let Some(run) = buffer.layout_runs().next() else {
                 continue;
             };
-            let gap = style.font_size * self.scale * 0.5;
-            let x = block.x - gap - run.line_w;
-            let span = Span {
-                end: marker.len(),
-                style,
-                background: None,
-            };
+            let gap = style.font_size * scale * 0.5;
+            let x = x - gap - run.line_w;
             let height = self.layout.height;
-            self.layout
-                .place(&buffer, &[span], x, baseline - run.line_y, self.scale);
+            self.layout.place(
+                &buffer,
+                self.styles,
+                &spans,
+                x,
+                baseline - run.line_y,
+                scale,
+            );
             self.layout.height = height;
             if let Some(line) = self.layout.lines.last_mut() {
                 // Keeps the lines sorted even if the marker is taller than the text.
@@ -629,19 +757,72 @@ impl<'a> Flow<'a> {
     }
 }
 
+/// Fills `buffer` with text made of `spans`, in a block with `style`.
+fn shape(
+    buffer: &mut Buffer,
+    fonts: &mut Fonts,
+    styles: &Styles,
+    style: &Style,
+    (text, spans): (&str, &[Span]),
+    align: Option<Align>,
+    scale: f32,
+) {
+    fonts.prepare(&style.font_family);
+    for span in spans {
+        fonts.prepare(&styles.get(span.element).font_family);
+    }
+    loop {
+        let mut start = 0;
+        let rich_text = spans.iter().enumerate().map(|(i, span)| {
+            // Spaces at the end may have been removed after the span was made.
+            let end = span.end.min(text.len());
+            let text = &text[start.min(end)..end];
+            start = end;
+            let style = styles.get(span.element);
+            (text, attributes(style, scale).metadata(i))
+        });
+        buffer.set_rich_text(
+            rich_text,
+            &attributes(style, scale),
+            Shaping::Advanced,
+            align,
+        );
+        buffer.shape_until_scroll(fonts.system(), false);
+
+        // Glyph 0 is the box that fonts show for characters they lack.
+        let missing = buffer.layout_runs().flat_map(|line| {
+            let missing = line.glyphs.iter().filter(|glyph| glyph.glyph_id == 0);
+            missing.flat_map(move |glyph| line.text[glyph.start..glyph.end].chars())
+        });
+        if !fonts.add_fallbacks(missing) {
+            break;
+        }
+    }
+}
+
 impl Layout {
     /// Adds the lines in `buffer` with their top left corner at `x` and `top`.
-    fn place(&mut self, buffer: &Buffer, spans: &[Span], x: f32, top: f32, scale: f32) {
+    fn place(
+        &mut self,
+        buffer: &Buffer,
+        styles: &Styles,
+        spans: &[Span],
+        x: f32,
+        top: f32,
+        scale: f32,
+    ) {
         for line in buffer.layout_runs() {
             let first_run = self.runs.len();
             let baseline = top + line.line_y;
             for glyphs in line.glyphs.chunk_by(|a, b| a.metadata == b.metadata) {
                 let span = &spans[glyphs[0].metadata];
-                let baseline = baseline - span.style.raise * scale;
+                let style = styles.get(span.element);
+                let baseline = baseline - style.raise * scale;
                 let ends_line = glyphs.as_ptr_range().end == line.glyphs.as_ptr_range().end;
-                self.decorate(span, glyphs, ends_line.then_some(line.text), x, baseline);
+                let line_text = ends_line.then_some(line.text);
+                self.decorate(style, span.background, glyphs, line_text, x, baseline);
                 for glyph in glyphs {
-                    self.push_glyph(glyph, first_run, span.style.color, x, baseline);
+                    self.push_glyph(glyph, first_run, style.color, x, baseline);
                 }
             }
             self.lines.push(Line {
@@ -685,7 +866,8 @@ impl Layout {
     /// `line_text` is set if these glyphs are the last ones in it.
     fn decorate(
         &mut self,
-        span: &Span,
+        style: &Style,
+        background: Option<Color>,
         glyphs: &[LayoutGlyph],
         line_text: Option<&str>,
         x: f32,
@@ -694,8 +876,8 @@ impl Layout {
         let TextDecoration {
             underline,
             line_through,
-        } = span.style.text_decoration;
-        if span.background.is_none() && !underline && !line_through {
+        } = style.text_decoration;
+        if background.is_none() && !underline && !line_through {
             return;
         }
         // The space at which a line was wrapped is not visible.
@@ -724,14 +906,14 @@ impl Layout {
             });
         };
         // Proportions that suit most fonts.
-        if let Some(background) = span.background {
+        if let Some(background) = background {
             add(-0.9, 1.15, background);
         }
         if underline {
-            add(0.1, 0.06, span.style.color);
+            add(0.1, 0.06, style.color);
         }
         if line_through {
-            add(-0.28, 0.06, span.style.color);
+            add(-0.28, 0.06, style.color);
         }
     }
 }
