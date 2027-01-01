@@ -1,0 +1,197 @@
+//! The document tree.
+//!
+//! Nodes live in one `Vec` and link to each other with 4-byte ids instead of
+//! pointers, which keeps them small, close together in memory, and free of
+//! reference counting.
+
+use std::num::NonZeroU32;
+
+use html5ever::tendril::StrTendril;
+use html5ever::{Attribute, LocalName, QualName, local_name, ns};
+
+/// Index of a node in its [`Dom`]. Never zero, so `Option<NodeId>` is 4 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeId(NonZeroU32);
+
+#[derive(Debug)]
+pub struct Node {
+    pub data: NodeData,
+    pub parent: Option<NodeId>,
+    pub previous_sibling: Option<NodeId>,
+    pub next_sibling: Option<NodeId>,
+    pub first_child: Option<NodeId>,
+    pub last_child: Option<NodeId>,
+}
+
+#[derive(Debug)]
+pub enum NodeData {
+    Document,
+    Element(Element),
+    Text(StrTendril),
+    /// A comment or processing instruction. Nothing reads the contents yet, so
+    /// they are not kept.
+    Comment,
+}
+
+#[derive(Debug)]
+pub struct Element {
+    pub name: QualName,
+    pub attributes: Vec<Attribute>,
+}
+
+// Pages easily have tens of thousands of nodes; growing this should be a choice.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Node>() <= 72);
+
+#[derive(Debug)]
+pub struct Dom {
+    nodes: Vec<Node>,
+}
+
+impl Default for Dom {
+    fn default() -> Self {
+        let mut dom = Self { nodes: Vec::new() };
+        dom.create(NodeData::Document);
+        dom
+    }
+}
+
+impl Dom {
+    /// The root of every tree.
+    pub const DOCUMENT: NodeId = NodeId(NonZeroU32::MIN);
+
+    pub fn node(&self, id: NodeId) -> &Node {
+        &self.nodes[id.0.get() as usize - 1]
+    }
+
+    pub(crate) fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        &mut self.nodes[id.0.get() as usize - 1]
+    }
+
+    /// Adds a node that is not in the tree yet.
+    pub fn create(&mut self, data: NodeData) -> NodeId {
+        self.nodes.push(Node {
+            data,
+            parent: None,
+            previous_sibling: None,
+            next_sibling: None,
+            first_child: None,
+            last_child: None,
+        });
+        let id = u32::try_from(self.nodes.len()).expect("document has more than 2^32 nodes");
+        NodeId(NonZeroU32::new(id).expect("a node was just added"))
+    }
+
+    /// Moves `child` to the end of `parent`.
+    pub fn append(&mut self, parent: NodeId, child: NodeId) {
+        self.detach(child);
+        let previous = self.node(parent).last_child;
+        self.link(parent, previous, child, None);
+    }
+
+    /// Moves `child` in front of `sibling`. Does nothing if `sibling` has no parent.
+    pub fn insert_before(&mut self, sibling: NodeId, child: NodeId) {
+        self.detach(child);
+        if let Some(parent) = self.node(sibling).parent {
+            let previous = self.node(sibling).previous_sibling;
+            self.link(parent, previous, child, Some(sibling));
+        }
+    }
+
+    /// Adds text to the end of `parent`, extending a text node that is already there.
+    pub fn append_text(&mut self, parent: NodeId, text: StrTendril) {
+        let previous = self.node(parent).last_child;
+        if let Some(text) = self.extend_text(previous, text) {
+            let child = self.create(NodeData::Text(text));
+            self.append(parent, child);
+        }
+    }
+
+    /// Adds text in front of `sibling`, extending a text node that is already there.
+    pub fn insert_text_before(&mut self, sibling: NodeId, text: StrTendril) {
+        let previous = self.node(sibling).previous_sibling;
+        if let Some(text) = self.extend_text(previous, text) {
+            let child = self.create(NodeData::Text(text));
+            self.insert_before(sibling, child);
+        }
+    }
+
+    /// Takes a node and everything below it out of the tree.
+    pub fn detach(&mut self, id: NodeId) {
+        let node = self.node_mut(id);
+        let parent = node.parent.take();
+        let previous = node.previous_sibling.take();
+        let next = node.next_sibling.take();
+
+        if let Some(previous) = previous {
+            self.node_mut(previous).next_sibling = next;
+        } else if let Some(parent) = parent {
+            self.node_mut(parent).first_child = next;
+        }
+        if let Some(next) = next {
+            self.node_mut(next).previous_sibling = previous;
+        } else if let Some(parent) = parent {
+            self.node_mut(parent).last_child = previous;
+        }
+    }
+
+    /// The text of the first `<title>`, with whitespace collapsed.
+    pub fn title(&self) -> Option<String> {
+        let title = self.nodes.iter().find(|node| {
+            matches!(&node.data, NodeData::Element(element)
+                if element.name.ns == ns!(html) && element.name.local == local_name!("title"))
+        })?;
+        // The parser only ever puts a single text node inside <title>.
+        let NodeData::Text(text) = &self.node(title.first_child?).data else {
+            return None;
+        };
+        let words: Vec<&str> = text.split_ascii_whitespace().collect();
+        (!words.is_empty()).then(|| words.join(" "))
+    }
+
+    /// Releases memory reserved for nodes that were never added.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.nodes.shrink_to_fit();
+    }
+
+    fn link(
+        &mut self,
+        parent: NodeId,
+        previous: Option<NodeId>,
+        child: NodeId,
+        next: Option<NodeId>,
+    ) {
+        let node = self.node_mut(child);
+        node.parent = Some(parent);
+        node.previous_sibling = previous;
+        node.next_sibling = next;
+
+        match previous {
+            Some(previous) => self.node_mut(previous).next_sibling = Some(child),
+            None => self.node_mut(parent).first_child = Some(child),
+        }
+        match next {
+            Some(next) => self.node_mut(next).previous_sibling = Some(child),
+            None => self.node_mut(parent).last_child = Some(child),
+        }
+    }
+
+    /// Returns the text back if `node` is not a text node that could take it.
+    fn extend_text(&mut self, node: Option<NodeId>, text: StrTendril) -> Option<StrTendril> {
+        if let Some(node) = node
+            && let NodeData::Text(existing) = &mut self.node_mut(node).data
+        {
+            existing.push_tendril(&text);
+            return None;
+        }
+        Some(text)
+    }
+}
+
+impl Element {
+    pub fn has_attribute(&self, name: &LocalName) -> bool {
+        self.attributes
+            .iter()
+            .any(|attribute| attribute.name.local == *name)
+    }
+}

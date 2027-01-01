@@ -1,6 +1,6 @@
 [package]
 name = "batbut"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 description = "Lightweight browser engine"
 license-file = "LICENSE"
@@ -11,3 +11,9 @@ publish = false
 lto = true
 codegen-units = 1
 strip = true
+
+[dependencies]
+cosmic-text = "0.19.0"
+html5ever = "0.40.1"
+softbuffer = "0.4.8"
+winit = "0.30.13"

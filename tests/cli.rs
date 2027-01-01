@@ -22,3 +22,15 @@ fn unknown_argument_fails_with_usage() {
     assert!(!output.status.success());
     assert!(String::from_utf8(output.stderr).unwrap().contains("Usage:"));
 }
+
+#[test]
+fn missing_file_is_reported() {
+    let output = batbut().arg("no-such-file.html").output().unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("no-such-file.html")
+    );
+}

@@ -35,16 +35,28 @@ Target: web berbasis dokumen (Wikipedia, blog, berita, dokumentasi), bukan
 kompatibilitas penuh dengan Chromium. Prioritasnya hemat memori dan CPU.
 
 - Buat sendiri: DOM, cascade style, layout, paint, manajemen tab.
-- Pakai library: `html5ever`, `cssparser`, `rustls`, `cosmic-text`, `tiny-skia`,
-  QuickJS. Jangan menulis TLS atau kriptografi sendiri.
+- Pakai library: `html5ever`, `cosmic-text`, `winit`, dan `softbuffer` (sudah
+  dipakai), lalu `cssparser`, `tiny-skia`, `rustls`, dan QuickJS saat tahapnya
+  tiba. Jangan menulis TLS atau kriptografi sendiri.
 - DOM disimpan dalam arena dengan indeks `u32`, bukan pointer per node.
 - Style hasil hitungan dipakai bersama oleh elemen yang sama.
 - Gambar di-decode sesuai ukuran tampil, hanya saat dekat layar.
 - Gambar ulang hanya saat ada perubahan; layout dihitung inkremental.
 
+## Kode
+
+Alur: `html.rs` → `dom.rs` → `style.rs` + `layout.rs` → `paint.rs` → `window.rs`.
+
+- Jalankan: `cargo run -- tests/pages/article.html`.
+- Tes layout (`tests/rendering.rs`) memakai font Ahem yang tiap glyph-nya kotak
+  1em, jadi posisi bisa diperiksa persis tanpa bergantung pada font sistem.
+- Telusuri DOM dengan loop, bukan rekursi, supaya halaman yang bersarang sangat
+  dalam tidak membuat stack overflow.
+- Build rilis lambat karena LTO; untuk kerja harian cukup build debug.
+
 ## Tahapan
 
-1. HTML lokal → DOM → layout blok → jendela
+1. HTML lokal → DOM → layout blok → jendela (selesai)
 2. Cascade CSS, box model, teks inline
 3. HTTP/HTTPS, gambar, cache
 4. Scroll, link, riwayat, form
@@ -53,4 +65,13 @@ kompatibilitas penuh dengan Chromium. Prioritasnya hemat memori dan CPU.
 7. Tab, proses terpisah, sandbox
 8. Web Platform Tests dan benchmark RAM/CPU
 
-Status: kerangka proyek dan CI sudah ada; tahap 1 belum dimulai.
+Status: tahap 1 selesai di v0.1.0. Berikutnya tahap 2.
+
+Batasan yang sudah diketahui:
+
+- `style.rs` masih gaya bawaan per elemen yang ditulis langsung; CSS halaman,
+  tebal/miring di dalam paragraf, dan penanda daftar menunggu tahap 2.
+- Halaman belum bisa digulir (tahap 4).
+- Posisi glyph memakan sebagian besar memori di halaman besar: HTML 1,2 MB
+  memakai sekitar 42 MB. Kandidat pertama untuk dihemat.
+- `html5ever` melambat kuadratik pada elemen yang bersarang ribuan tingkat.
