@@ -1,8 +1,8 @@
 name: CI
 
 # Every push and pull request is compiled and tested on three platforms.
-# On main, a version in Cargo.toml that has no tag yet is also built,
-# tagged and released.
+# Every push to main that passes is also built, tagged with the next version
+# and released. Put [skip ci] in the commit message to push without a tag.
 on:
   push:
     branches: [main]
@@ -11,6 +11,7 @@ on:
 permissions:
   contents: read
 
+# Runs on main go one at a time, so two pushes never pick the same version.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -45,25 +46,25 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.check.outputs.version }}
-      release: ${{ steps.check.outputs.release }}
+      version: ${{ steps.next.outputs.version }}
+      release: ${{ steps.next.outputs.release }}
     steps:
       - uses: actions/checkout@v7
-      - name: Check whether this version is already tagged
-        id: check
+      - name: Pick the next version
+        id: next
         run: |
-          version=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[0].version')
-          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
-            release=false
-          else
-            status=$?
-            # 2 means "no such tag"; anything else is a real failure.
-            [ "$status" -eq 2 ] || exit "$status"
-            release=true
+          tags=$(git ls-remote --tags --refs origin 'v*')
+          if grep -q "^$GITHUB_SHA" <<< "$tags"; then
+            # A re-run of a commit that was already released.
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "Commit already tagged, nothing to release" >> "$GITHUB_STEP_SUMMARY"
+            exit
           fi
+          base=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[0].version')
+          version=$(sed 's#.*refs/tags/##' <<< "$tags" | bash .github/next-version.sh "$base")
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "release=$release" >> "$GITHUB_OUTPUT"
-          echo "v$version, release: $release" >> "$GITHUB_STEP_SUMMARY"
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$version" >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: version
@@ -88,6 +89,13 @@ jobs:
           rustup toolchain install stable --profile minimal --target "$TARGET" --no-self-update
           rustup default stable
       - run: cargo build --release --locked --target "$TARGET"
+        env:
+          BATBUT_VERSION: ${{ env.VERSION }}
+      - name: Check that the binary reports the tagged version
+        run: |
+          reported=$("target/$TARGET/release/batbut" --version | tr -d '\r')
+          echo "$reported"
+          [ "$reported" = "batbut $VERSION" ]
       - name: Package
         run: |
           name="batbut-v$VERSION-$TARGET"

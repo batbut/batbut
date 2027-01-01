@@ -18,9 +18,14 @@ Semuanya berjalan di GitHub Actions lewat `.github/workflows/ci.yml`:
 
 - Setiap push ke `main` dan setiap PR: `cargo fmt --check`, `cargo clippy`, dan
   `cargo test` di Windows, Linux, dan macOS.
-- Rilis: naikkan `version` di `Cargo.toml` (dan `Cargo.lock`), lalu push ke `main`.
-  Jika tag `v<version>` belum ada, workflow membuat binary tiga platform, tag,
-  dan GitHub Release. Jangan membuat tag secara manual.
+- Setiap push ke `main` yang lolos tes otomatis dibuatkan binary tiga platform,
+  tag, dan GitHub Release. Jangan membuat tag secara manual.
+- Nomor patch naik sendiri dari tag terakhir (`.github/next-version.sh`), tanpa
+  commit balik ke `main`. Jadi `version` di `Cargo.toml` tidak ikut naik; binary
+  rilis mendapat versinya lewat `BATBUT_VERSION` saat build.
+- Untuk naik minor/major, ubah `version` di `Cargo.toml` dan `Cargo.lock`,
+  misalnya ke `0.1.0`, lalu push.
+- Push tanpa tag dan rilis: tulis `[skip ci]` di pesan commit (tes juga dilewati).
 - Versi `0.x` dirilis sebagai pre-release.
 - `actions/checkout` minimal v6.0.3, karena versi lama gagal di repo SHA-256.
 
