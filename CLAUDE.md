@@ -27,6 +27,12 @@ Semuanya berjalan di GitHub Actions lewat `.github/workflows/ci.yml`:
   misalnya ke `0.1.0`, lalu push.
 - Push tanpa tag dan rilis: tulis `[skip ci]` di pesan commit (tes juga dilewati).
 - Versi `0.x` dirilis sebagai pre-release.
+- Rilis harus jalan di komputer yang bukan milik pengembang: binary Linux dibangun
+  di `almalinux:9` (glibc 2.34; yang dibangun di `ubuntu-latest` gagal di Ubuntu
+  24.04), dan binary Windows tanpa `VCRUNTIME140.dll` (`.cargo/config.toml`).
+- Setelah rilis, CI memasangnya dengan perintah satu baris dari situs
+  (`install.ps1` dan `install.sh` di repo `batbut.github.io`). Nama berkas rilis
+  dan `SHA256SUMS` dipakai skrip itu, jadi ubah keduanya bersamaan.
 - `actions/checkout` minimal v6.0.3, karena versi lama gagal di repo SHA-256.
 
 ## Arah desain
@@ -36,11 +42,15 @@ kompatibilitas penuh dengan Chromium. Prioritasnya sesuai tagline: hemat memori
 dan CPU, serta aman dari halaman yang tidak tepercaya. Target ringan dan aman per
 tahap ada di `README.md`.
 
+- Yang dihemat adalah CPU dan memori saat berjalan. Ukuran binary boleh naik beberapa
+  MB kalau ada gunanya, misalnya `aws-lc-rs` untuk pertukaran kunci yang tahan
+  komputer kuantum.
+- Jangan menulis lebih ringan dari browser atau alat lain sebelum diukur sendiri.
 - Kode sendiri tidak memakai `unsafe`.
 
 - Buat sendiri: DOM, cascade style, layout, paint, manajemen tab.
 - Pakai library: `html5ever`, `cssparser`, `cosmic-text`, `winit`, `softbuffer`,
-  `ureq` + `rustls` (`ring`), dan decoder gambar tanpa `unsafe` (sudah dipakai),
+  `ureq` + `rustls` (`aws-lc-rs`), dan decoder gambar tanpa `unsafe` (sudah dipakai),
   lalu QuickJS dan `tiny-skia` saat dibutuhkan (kotak biasa cukup digambar
   langsung). Jangan menulis TLS atau
   kriptografi sendiri.
@@ -63,6 +73,10 @@ gaya bawaan browser ada di `ua.css`.
 - Semua aturan tentang apa yang boleh dijangkau halaman ada di `net.rs`
   (`permitted`, `Addresses`, `CachingResolver`). Jangan membuka koneksi di tempat
   lain.
+- User-Agent jujur menyebut batbut: `batbut/<versi> (+https://batbut.github.io)`.
+  Situsnya ada di repo `git@github.com:batbut/batbut.github.io.git`, dan bagian
+  "Pemilik situs" di sana menjelaskan perilaku jaringan batbut: perbarui kalau
+  perilakunya berubah.
 - Setiap format gambar baru di `decode.rs` harus memeriksa ukuran sebelum
   mengalokasikan memori, dan ikut dalam tes `broken_files_do_no_harm`.
 - Tes jaringan (`tests/loading.rs`) memakai server di dalam tes, bukan internet.

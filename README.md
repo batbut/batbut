@@ -2,7 +2,7 @@
 
 **Ringan dan aman.**
 
-Lightweight Browser Engine
+Lightweight Browser Engine: <https://batbut.github.io>
 
 Engine browser yang ditulis sendiri dalam Rust untuk web berbasis dokumen
 (Wikipedia, blog, berita, dokumentasi), bukan untuk kompatibilitas penuh dengan
@@ -14,11 +14,29 @@ Chromium.
   memakai `unsafe`, dan nantinya setiap tab berjalan di proses terpisah dengan
   sandbox.
 
+## Memasang
+
+Windows, di PowerShell:
+
+```powershell
+irm https://batbut.github.io/install.ps1 | iex
+```
+
+Linux dan macOS, di terminal:
+
+```sh
+curl -fsSL https://batbut.github.io/install.sh | sh
+```
+
+Perintah yang sama juga untuk memperbarui. Tidak perlu hak administrator: satu
+berkas ditaruh di `%LOCALAPPDATA%\Programs\batbut` atau `~/.local/bin`, dan hapus
+berkas itu untuk mencopotnya. Tersedia untuk Windows 64-bit, Mac dengan Apple
+silicon, dan Linux x86-64 dengan glibc 2.34 ke atas (misalnya Ubuntu 22.04 dan
+Debian 12).
+
 ## Mencoba
 
-Unduh binary untuk Windows, Linux, atau macOS dari
-[halaman rilis](https://github.com/batbut/batbut/releases), lalu buka situs web
-atau berkas di komputermu:
+Buka situs web atau berkas di komputermu:
 
 ```
 batbut example.com
@@ -89,7 +107,9 @@ browser lain menyusul di tahap 8, saat fiturnya sudah lebih setara.
 - **HTML:** parsing HTML5 lengkap, termasuk yang tidak rapi, lewat `html5ever`.
   Form, video, dan iframe belum tampil.
 - **Jaringan:** HTTP/1.1 dan HTTPS dengan gzip, redirect, cache di disk (RFC 9111),
-  dan berbagai encoding teks. Tanpa cookie, Referer, dan proxy.
+  dan berbagai encoding teks. Tanpa cookie, Referer, dan proxy. Kunci enkripsi
+  disepakati dengan cara yang tahan komputer kuantum (X25519MLKEM768) kalau
+  servernya mendukung.
 - **Gambar:** JPEG, PNG, GIF, dan WebP (frame pertama saja untuk animasi). Belum
   ada SVG, AVIF, `srcset`, dan gambar latar.
 - **Selector:** tag, kelas, id, atribut, semua kombinator, `:nth-child()` dan

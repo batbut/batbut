@@ -50,7 +50,8 @@ fn show(target: &OsStr) -> Result<(), Box<dyn Error>> {
     let url = find(target)?;
     // Without a cache everything still works, only slower.
     let cache = Cache::default_folder().and_then(|folder| Cache::open(folder, CACHE_SIZE).ok());
-    let user_agent = format!("batbut/{VERSION} (+{})", env!("CARGO_PKG_REPOSITORY"));
+    // The address tells the owners of sites who is visiting them.
+    let user_agent = format!("batbut/{VERSION} (+{})", env!("CARGO_PKG_HOMEPAGE"));
     window::open(url, Client::new(&user_agent, cache))
 }
 

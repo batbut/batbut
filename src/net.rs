@@ -12,6 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustls::crypto::CryptoProvider;
 use ureq::config::Config;
 use ureq::http::{Uri, header};
 use ureq::tls::{RootCerts, TlsConfig};
@@ -274,12 +275,16 @@ impl Client {
     }
 }
 
-#[allow(deprecated)] // For `ring`; see Cargo.toml.
+/// What encrypts the connections. With a server that supports it, the keys are
+/// agreed on in a way that is also safe from quantum computers.
+fn crypto() -> CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
 fn config(user_agent: &str) -> Config {
-    let crypto = Arc::new(rustls::crypto::ring::default_provider());
     let tls = TlsConfig::builder()
         .root_certs(RootCerts::PlatformVerifier)
-        .unversioned_rustls_crypto_provider(crypto)
+        .unversioned_rustls_crypto_provider(Arc::new(crypto()))
         .build();
     let seconds = |seconds| Some(Duration::from_secs(seconds));
     Agent::config_builder()
@@ -578,6 +583,12 @@ mod tests {
             url: url(text),
             is_local: false,
         }
+    }
+
+    #[test]
+    fn keys_are_first_offered_in_a_quantum_safe_way() {
+        let first = crypto().kx_groups[0].name();
+        assert_eq!(first, rustls::NamedGroup::X25519MLKEM768);
     }
 
     #[test]
