@@ -39,7 +39,13 @@ jobs:
           rustup default stable
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast 2>&1 | tee target/test.log
+      # Only people with an account can read the log, but everybody can read this.
+      - name: Show what failed
+        if: failure()
+        run: |
+          grep -A 8 "panicked at" target/test.log | head -c 30000 | sed 's/%/%25/g' |
+            awk 'NR == 1 { printf "::error::" } { printf "%s%%0A", $0 } END { print "" }'
 
   version:
     needs: test
