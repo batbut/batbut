@@ -1,4 +1,7 @@
+use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::Command;
+use std::{fs, io, thread};
 
 fn batbut() -> Command {
     Command::new(env!("CARGO_BIN_EXE_batbut"))
@@ -130,4 +133,150 @@ fn a_missing_file_in_a_folder_here_is_not_on_the_web() {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
     }
+}
+
+/// A home folder of its own, without what the user has set for proxies.
+struct Home(PathBuf);
+
+impl Home {
+    fn new(name: &str) -> Self {
+        let name = format!("batbut-cli-{}-{name}", std::process::id());
+        Self(std::env::temp_dir().join(name))
+    }
+
+    fn batbut(&self) -> Command {
+        let mut command = batbut();
+        for name in ["HOME", "XDG_CACHE_HOME", "LOCALAPPDATA"] {
+            command.env(name, &self.0);
+        }
+        for name in ["BATBUT", "HTTPS", "HTTP", "ALL", "NO"] {
+            let name = format!("{name}_PROXY");
+            command.env_remove(name.to_lowercase()).env_remove(name);
+        }
+        command
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Returns the exit code, what is on the page, and what batbut says.
+fn run(command: &mut Command) -> (i32, String, String) {
+    let output = command.output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    let code = output.status.code().unwrap();
+    (code, text(output.stdout), text(output.stderr))
+}
+
+#[test]
+fn nothing_goes_around_a_proxy() {
+    let home = Home::new("proxy");
+    // Takes connections and ends them.
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("socks5h://u:secret@{}", proxy.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in proxy.incoming().flatten() {
+            let _ = io::copy(&mut io::Read::take(stream, 3), &mut io::sink());
+        }
+    });
+    // Nobody can have registered this one.
+    let site = "http://a.invalid/";
+    for command in ["read", "open", "--dump"] {
+        for name in ["BATBUT_PROXY", "ALL_PROXY", "https_proxy"] {
+            let (code, page, said) = run(home.batbut().env(name, &address).args([command, site]));
+            assert_eq!((code, &*page), (1, ""), "{said}");
+            assert!(said.contains("the proxy socks5h://127.0.0.1:"), "{said}");
+            assert!(!said.contains("secret"), "{said}");
+        }
+        let flag = ["--proxy", &address, command, site];
+        assert!(
+            run(home.batbut().args(flag))
+                .2
+                .contains("the proxy socks5h")
+        );
+        let flag = ["--proxy", "off", command, site];
+        let (_, _, said) = run(home.batbut().env("ALL_PROXY", &address).args(flag));
+        assert!(!said.contains("proxy"), "{said}");
+    }
+    for wrong in ["", "nonsense://a", "socks5h://", "http://a b"] {
+        let (code, page, said) = run(home.batbut().args(["--proxy", wrong, "read", site]));
+        assert_eq!((code, &*page), (1, ""));
+        assert!(
+            said.contains("--proxy has to be") || said.contains("--proxy can only"),
+            "{said}"
+        );
+    }
+    // One that cannot be read is still one that somebody wants.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let value = std::ffi::OsStr::from_bytes(b"socks5h://\xff:1");
+        let (code, _, said) = run(home.batbut().env("HTTPS_PROXY", value).args(["read", site]));
+        assert_eq!(code, 1);
+        assert!(said.contains("HTTPS_PROXY has to be"), "{said}");
+    }
+    // Only what was opened without the proxy could have left something in the cache.
+    let folder = home.0.join("batbut");
+    let left = fs::read_dir(folder).map_or(0, |files| files.count());
+    assert!(left <= 2, "{left}");
+}
+
+#[test]
+fn pages_stay_open_between_commands() {
+    let home = Home::new("tabs");
+    let page = home.0.join("page.html");
+    fs::create_dir_all(&home.0).unwrap();
+    fs::write(
+        &page,
+        "<p>Say <input name=a aria-label=Word> <a href=#b>B</a>",
+    )
+    .unwrap();
+    let local = |args: &[&str]| run(home.batbut().arg("--local").args(args));
+
+    let (code, text, said) = local(&["open", page.to_str().unwrap()]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(text, "Say [e1 text \"Word\" = \"\"] B[e2]\n");
+    assert_eq!(local(&["type", "e1", "two words"]).0, 0);
+    let (_, text, _) = local(&["read"]);
+    assert_eq!(text, "Say [e1 text \"Word\" = \"two words\"] B[e2]\n");
+    let (code, text, said) = run(home.batbut().arg("read"));
+    assert_eq!((code, &*text), (1, ""));
+    assert!(said.contains("--local"), "{said}");
+    assert!(run(home.batbut().arg("tabs")).1.starts_with("* 1 "));
+    assert_eq!(run(home.batbut().args(["close", "--all"])).0, 0);
+    assert_eq!(local(&["read"]).0, 1);
+}
+
+/// The instructions for AI have to be about the commands that there are.
+#[test]
+fn the_skill_only_has_commands_that_exist() {
+    let home = Home::new("skill");
+    let skill = include_str!("../skills/batbut/SKILL.md");
+    let examples = skill.split("```sh\n").nth(1).unwrap();
+    let examples = examples.split("```").next().unwrap();
+    let mut count = 0;
+    for line in examples.lines() {
+        let line = line.split('#').next().unwrap();
+        // Arguments in quotes are one.
+        let words = line
+            .split('"')
+            .enumerate()
+            .flat_map(|(i, part)| match i % 2 {
+                0 => part.split_whitespace().collect(),
+                _ => vec![part],
+            });
+        let words: Vec<&str> = words.collect();
+        assert_eq!(words[0], "batbut");
+        // Without tabs, and without a way to the internet, all of them fail. But those that
+        // do not exist are mistakes.
+        let mut command = home.batbut();
+        command.env("BATBUT_PROXY", "socks5h://127.0.0.1:1");
+        let (code, _, said) = run(command.args(&words[1..]));
+        assert_ne!(code, 2, "{line}: {said}");
+        count += 1;
+    }
+    assert!(count > 12, "{count}");
 }

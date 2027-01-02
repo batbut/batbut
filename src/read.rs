@@ -4,19 +4,25 @@
 //! This goes by the document and its styles instead of by [`crate::layout`], which
 //! forgets the text as soon as it knows where the glyphs go. Text that a person
 //! would not see is left out, and nothing in the result can control a terminal.
+//!
+//! With [`Marks`], everything that a person could use has its number behind it, as in
+//! `Next page[e12]`, and nothing that the page says can look like such a mark.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use encoding_rs::Encoding;
 use html5ever::{LocalName, local_name, ns};
+use unicode_width::UnicodeWidthChar;
 use url::Url;
 
 use crate::css::{self, Display, ListStyle, Side};
 use crate::dom::{Dom, Element, Node, NodeData, NodeId};
+use crate::forms::{self, Control, States, quotable};
 use crate::layout;
 use crate::page::Form;
 use crate::style::{self, Length, Style, Styles};
-use crate::text::Filter;
+use crate::text::{self, Filter};
 
 /// For all text of a page, in bytes. Indentation and empty cells can take more
 /// room than the page itself. What comes after this is left out.
@@ -58,6 +64,19 @@ const MAX_PLACEHOLDER: usize = 40;
 /// With a place for the page that is still empty, there can be a menu and a footer.
 const MAX_FRAME: usize = 1500;
 
+/// The name or value of a control, in characters.
+const MAX_NAME: usize = 200;
+/// Of the attribute `role`, which can be very long and on every element.
+const MAX_ROLE: usize = 64;
+/// Options of a `<select>` that are listed besides the chosen ones, and how long each
+/// can be, in characters.
+const MAX_OPTIONS: usize = 10;
+const MAX_OPTION: usize = 40;
+/// What pages say about something without text.
+const HINTS: [&str; 2] = ["aria-label", "title"];
+/// A button or link with more in it than this is not only a few words or an image.
+const MAX_BUTTON_NODES: usize = 64;
+
 /// A document and what is needed to read it.
 pub struct Source<'a> {
     pub dom: &'a Dom,
@@ -66,7 +85,30 @@ pub struct Source<'a> {
     pub url: &'a Url,
     /// What its links are relative to.
     pub base: &'a Url,
+    /// What the rest of them is sent in.
+    pub encoding: &'static Encoding,
     pub form: Form,
+    /// Numbers of the controls, if they should be marked.
+    pub marks: Option<&'a Marks>,
+}
+
+/// Which number each control has.
+#[derive(Debug, Default)]
+pub struct Marks {
+    numbers: HashMap<NodeId, usize>,
+}
+
+impl Marks {
+    /// Numbers the controls from `first` on.
+    pub fn new(controls: &[NodeId], first: usize) -> Self {
+        Self {
+            numbers: controls.iter().copied().zip(first..).collect(),
+        }
+    }
+
+    pub fn number(&self, node: NodeId) -> Option<usize> {
+        self.numbers.get(&node).copied()
+    }
 }
 
 /// A page as text.
@@ -88,6 +130,23 @@ pub struct Reading {
     pub needs_script: bool,
     /// Whether the end is missing because the page is too long.
     pub is_cut: bool,
+    /// The marks such as `[e12]` in `text`, in order. Anything else there that looks
+    /// like one is from the page, and was changed so that it does not anymore.
+    pub marks: Vec<Mark>,
+    /// Where the only `<main>` starts, if there is exactly one that is visible.
+    pub main: Option<usize>,
+    /// Where the element starts that the address points to.
+    pub target: Option<usize>,
+}
+
+/// Where the number of a control is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    /// With both brackets.
+    pub range: Range<usize>,
+    pub number: usize,
+    /// Where a link leads: its place in [`Reading::addresses`].
+    pub address: Option<usize>,
 }
 
 /// A link to another page.
@@ -137,7 +196,19 @@ fn read_up_to(max_text: usize, source: &Source) -> Reading {
         has_image: false,
         known: HashMap::new(),
         address_bytes: 0,
+        states: source.marks.map(|_| States::new(source.dom)),
+        drawn: HashMap::new(),
+        marks: Vec::new(),
+        large_buttons: Vec::new(),
+        is_on_button: false,
+        mark_end: None,
+        main: Landmark::default(),
+        target: Landmark::default(),
+        named_target: Landmark::default(),
+        mains: 0,
+        main_node: None,
     };
+    reader.find_drawn();
     reader.walk(max_text);
     reader.finish()
 }
@@ -194,6 +265,77 @@ struct Reader<'a> {
     /// The place of every address in the list.
     known: HashMap<String, usize>,
     address_bytes: usize,
+    /// How the controls are, if they get marks.
+    states: Option<States>,
+    /// By label: the checkboxes and radio buttons that only their label shows.
+    drawn: HashMap<NodeId, Vec<NodeId>>,
+    /// In the order of the text.
+    marks: Vec<PlacedMark>,
+    /// The buttons around the current position that have too much in them for a mark.
+    large_buttons: Vec<LargeButton>,
+    /// Whether the text goes into the mark of a button, which is written later.
+    is_on_button: bool,
+    /// Where the last mark ends that is in the text already.
+    mark_end: Option<usize>,
+    main: Landmark,
+    /// What has the id that the address points to, and what only has it as its name.
+    target: Landmark,
+    named_target: Landmark,
+    /// How many `<main>` there are, without those inside another one.
+    mains: usize,
+    main_node: Option<NodeId>,
+}
+
+/// A mark while the page is read.
+struct PlacedMark {
+    /// Empty if the mark belongs behind text. Those are written in the end, so that
+    /// everything that looks at the text before that works as without them.
+    range: Range<usize>,
+    number: usize,
+    is_off: bool,
+    address: Option<usize>,
+}
+
+struct LargeButton {
+    node: NodeId,
+    number: usize,
+    /// Length of the text before it.
+    start: usize,
+}
+
+/// A place that the text can be read from.
+#[derive(Clone, Copy, Default)]
+enum Landmark {
+    #[default]
+    Missing,
+    /// It is where the next character will be.
+    Next,
+    At(usize),
+}
+
+impl Landmark {
+    /// The text goes on at `place`.
+    fn arrive(&mut self, place: usize) {
+        if matches!(self, Self::Next) {
+            *self = Self::At(place);
+        }
+    }
+
+    /// Keeps it in its place after `length` bytes were added at `start`.
+    fn shift(&mut self, start: usize, length: usize) {
+        if let Self::At(place) = self
+            && *place > start
+        {
+            *place += length;
+        }
+    }
+
+    fn place(self) -> Option<usize> {
+        match self {
+            Self::At(place) => Some(place),
+            _ => None,
+        }
+    }
 }
 
 /// Room between two pieces of text in a line.
@@ -268,11 +410,16 @@ struct Anchor<'a> {
     node: NodeId,
     /// Length of the text before it.
     start: usize,
-    /// As in the document, because many can be open at a time.
-    href: &'a str,
+    /// As in the document, because many can be open at a time. `None` if it cannot be
+    /// opened.
+    href: Option<&'a str>,
     is_same_page: bool,
     /// Whether it leads to a place on this page that has a name, such as a note.
     is_reference: bool,
+    /// For its mark.
+    number: Option<usize>,
+    /// What its images say, if there is nothing else to see in it and it gets a mark.
+    image_name: Option<String>,
 }
 
 /// Text that means something else if what is around it is right next to it, such
@@ -313,6 +460,10 @@ enum GroupKind {
     Radicand,
     /// The lower one of two rows without a line between them.
     Row,
+    /// A button with a few words on it, which become part of its mark.
+    Button {
+        number: usize,
+    },
 }
 
 impl<'a> Reader<'a> {
@@ -362,6 +513,12 @@ impl<'a> Reader<'a> {
             addresses[place] = address;
         }
         self.reading.addresses = addresses;
+        self.reading.main = self.main.place().filter(|_| self.mains == 1);
+        self.reading.target = self.target.place().or(self.named_target.place());
+        if self.source.marks.is_some() {
+            write_marks(&mut self.reading, self.marks);
+            replace_fakes(&mut self.reading);
+        }
         self.reading
     }
 
@@ -380,9 +537,25 @@ impl<'a> Reader<'a> {
             }
             NodeData::Element(element) => element,
         };
+        let number = self.source.marks.and_then(|marks| marks.number(node));
         if is_never_text(element) {
             if takes_room(element) {
                 self.leave_room(Width::Wide);
+            }
+            let style = self.source.styles.get(node);
+            if !self.is_unseen(node) {
+                // Only a `<select>` can have a number here.
+                let is_line = number.is_some() && starts_line(element, style);
+                if is_line {
+                    self.break_line(1);
+                }
+                if let Some(number) = number {
+                    self.find_landmarks(node, element);
+                    self.push_field(node, element, number);
+                }
+                if is_line {
+                    self.break_line(1);
+                }
             }
             return false;
         }
@@ -391,10 +564,22 @@ impl<'a> Reader<'a> {
             return true;
         }
         let style = self.source.styles.get(node);
-        if style.display == Display::None || is_tiny(style) {
+        if self.is_unseen(node) {
+            let takes_room =
+                style.display != Display::None && !is_tiny(style) && !style.is_absolute;
+            let is_line = takes_room && starts_line(element, style);
+            if is_line {
+                self.break_line(1);
+            }
             self.skip_hidden(node, element, style);
+            if is_line {
+                self.break_line(1);
+            } else if takes_room {
+                self.leave_room(Width::Wide);
+            }
             return false;
         }
+        self.find_landmarks(node, element);
         if element.name.ns == ns!(mathml) {
             return self.open_math(node, element, style);
         }
@@ -414,10 +599,24 @@ impl<'a> Reader<'a> {
             self.push_description(node, element);
             return false;
         }
+        if let Some(number) = number
+            && !self.open_control(node, element, number)
+        {
+            return false;
+        }
         if *name == local_name!("input") {
             self.leave_room(Width::Wide);
         }
         self.open_box(node, element, style);
+        for control in self.drawn.remove(&node).unwrap_or_default() {
+            let marks = self.source.marks;
+            if let Some(number) = marks.and_then(|marks| marks.number(control))
+                && let NodeData::Element(element) = &self.source.dom.node(control).data
+            {
+                self.push_field(control, element, number);
+                self.leave_room(Width::Wide);
+            }
+        }
 
         let is_next = self.last_button == Some(self.reading.text.len());
         if is_button(element) && is_next && self.fence.is_none() {
@@ -425,7 +624,7 @@ impl<'a> Reader<'a> {
             self.space = true;
         }
         if *name == local_name!("a") {
-            let anchor = self.anchor(node, element);
+            let anchor = self.anchor(node, element, number);
             let is_raised = |group: &Group| matches!(group.kind, GroupKind::Raised { .. });
             if anchor.as_ref().is_some_and(|anchor| anchor.is_reference)
                 && !self.groups.iter().rev().take(MAX_NEAR).any(is_raised)
@@ -687,7 +886,7 @@ impl<'a> Reader<'a> {
                 self.fractions.pop();
             }
         }
-        if !style.display.is_inline() || style.display == Display::None || is_tiny(style) {
+        if !style.display.is_inline() || self.is_unseen(node) {
             return;
         }
         if self.is_fragment(node, style) {
@@ -702,6 +901,74 @@ impl<'a> Reader<'a> {
                 gap.ends_box = !is_single(self.source.dom, node);
             }
         }
+    }
+
+    /// Looks for checkboxes and radio buttons that are hidden, and drawn by their label
+    /// instead. A click on the label changes them.
+    fn find_drawn(&mut self) {
+        let Source { dom, marks, .. } = self.source;
+        let Some(marks) = marks else { return };
+        let element = |node: NodeId| match &dom.node(node).data {
+            NodeData::Element(element) => Some(element),
+            _ => None,
+        };
+        let is_label = |element: &Element| element.name.local == local_name!("label");
+        let (mut controls, mut named) = (Vec::new(), HashMap::new());
+        for node in dom.page_nodes() {
+            let Some(element) = element(node) else {
+                continue;
+            };
+            let kind = forms::kind(element);
+            if matches!(kind, Some(Control::Checkbox | Control::Radio))
+                && marks.number(node).is_some()
+            {
+                controls.push((node, element));
+            } else if is_label(element)
+                && let Some(name) = element.attribute(&local_name!("for"))
+            {
+                named.entry(name).or_insert(node);
+            }
+        }
+        // What is inside of something hidden has no style of its own.
+        let hidden = self.hidden_controls(controls.iter().map(|(node, _)| *node));
+        for (node, field) in controls {
+            if !hidden.contains(&node) {
+                continue;
+            }
+            let id = field.attribute(&local_name!("id"));
+            let around = std::iter::successors(dom.node(node).parent, |&id| dom.node(id).parent);
+            let around = around.take(MAX_NEAR).find(|&parent| {
+                element(parent).is_some_and(|element| {
+                    is_label(element) && element.attribute(&local_name!("for")).is_none()
+                })
+            });
+            let label = id.and_then(|id| named.get(id).copied()).or(around);
+            if let Some(label) = label {
+                self.drawn.entry(label).or_default().push(node);
+            }
+        }
+    }
+
+    /// Those of `controls`, which are in document order, that nobody can see.
+    fn hidden_controls(&self, controls: impl Iterator<Item = NodeId>) -> HashSet<NodeId> {
+        let dom = self.source.dom;
+        let mut controls: HashSet<NodeId> = controls.collect();
+        let mut next = (!controls.is_empty()).then_some(Dom::DOCUMENT);
+        while let Some(node) = next {
+            let is_element = matches!(dom.node(node).data, NodeData::Element(_));
+            let is_shown = !is_element || !self.is_unseen(node);
+            if is_shown {
+                controls.remove(&node);
+            }
+            next = dom.next(node, is_shown);
+        }
+        controls
+    }
+
+    /// Whether nobody can see `node` or anything in it.
+    fn is_unseen(&self, node: NodeId) -> bool {
+        let style = self.source.styles.get(node);
+        style.display == Display::None || is_tiny(style) || self.source.styles.is_invisible(node)
     }
 
     /// Leaves out an element that nobody can see.
@@ -895,11 +1162,24 @@ impl<'a> Reader<'a> {
         };
         // Such as a root in a fraction.
         while let Some(group) = self.groups.pop_if(|group| group.node == node) {
-            self.close_group(&group);
+            if let GroupKind::Button { number } = group.kind {
+                self.close_button(node, number, group.start);
+            } else {
+                self.close_group(&group);
+            }
             self.last_button = None;
         }
         if let Some(anchor) = self.anchors.pop_if(|anchor| anchor.node == node) {
             self.close_anchor(anchor);
+        }
+        if let Some(button) = self.large_buttons.pop_if(|button| button.node == node) {
+            self.close_large_button(&button);
+        }
+        if self.main_node == Some(node) {
+            self.main_node = None;
+            if matches!(self.main, Landmark::Next) {
+                self.main = Landmark::Missing; // There is nothing in it.
+            }
         }
         let style = self.source.styles.get(node);
         if self.quotes.pop_if(|quote| *quote == node).is_some() {
@@ -960,7 +1240,7 @@ impl<'a> Reader<'a> {
         let missing = (runs.max().unwrap_or(0) + 1).saturating_sub(3);
         if missing > 0 {
             self.reading.text.insert_str(start, &"`".repeat(missing));
-            self.move_links(start, missing);
+            self.move_places(start, missing);
         }
         self.reading.text.push('\n');
         self.write_indent();
@@ -970,11 +1250,23 @@ impl<'a> Reader<'a> {
         self.breaks = 0;
     }
 
-    /// Keeps the links in their place after `length` bytes were added at `start`.
-    fn move_links(&mut self, start: usize, length: usize) {
+    /// Keeps links, marks and landmarks in their place after `length` bytes were added
+    /// at `start`.
+    fn move_places(&mut self, start: usize, length: usize) {
         let links = self.reading.links.iter_mut().rev();
         for link in links.take_while(|link| link.end > start) {
             link.end += length;
+        }
+        let marks = self.marks.iter_mut().rev();
+        for mark in marks.take_while(|mark| mark.range.end > start) {
+            mark.range.start += length;
+            mark.range.end += length;
+        }
+        if let Some(end) = self.mark_end.as_mut().filter(|end| **end > start) {
+            *end += length;
+        }
+        for landmark in [&mut self.main, &mut self.target, &mut self.named_target] {
+            landmark.shift(start, length);
         }
     }
 
@@ -1034,8 +1326,12 @@ impl<'a> Reader<'a> {
     /// Adds text that is directly in `element`.
     fn push_text(&mut self, element: NodeId, text: &str) {
         let style = self.source.styles.get(element);
-        if style.font_size <= TINY {
-            self.reading.hidden += count_visible(text);
+        if style.font_size <= TINY || style.is_hidden {
+            let hidden = count_visible(text);
+            self.reading.hidden += hidden;
+            if style.is_hidden && hidden > 0 {
+                self.leave_room(Width::Wide);
+            }
             return;
         }
         let is_cell = self.table.as_ref().is_some_and(|table| table.row.is_some());
@@ -1081,23 +1377,35 @@ impl<'a> Reader<'a> {
                 }
                 self.kept_spaces = self.kept_spaces.min(MAX_SPACES);
             } else if self.filter.keeps(c) {
-                if self.joins_number(c) || self.crosses_gap(c, chars.peek().copied()) {
+                if self.joins_number(c)
+                    || self.crosses_gap(c, chars.peek().copied())
+                    || self.follows_mark(c)
+                {
                     self.space = true;
                 }
                 self.catch_up(struck);
-                if c == '|' && is_cell {
-                    // Those in front of it would otherwise undo this one.
-                    let text = self.reading.text.as_bytes();
-                    let before = text.iter().rev().take_while(|&&byte| byte == b'\\').count();
-                    let escapes = std::iter::repeat_n('\\', before + 1);
-                    self.reading.text.extend(escapes);
-                }
-                self.reading.text.push(c);
-                self.column += 1;
+                self.push_visible(c, is_cell);
             } else if !is_hint(c, self.math.is_some()) {
                 self.reading.hidden += 1;
             }
         }
+    }
+
+    fn push_visible(&mut self, c: char, is_cell: bool) {
+        if c == '|' && is_cell && !self.is_on_button {
+            // Those in front of it would otherwise undo this one.
+            let text = self.reading.text.as_bytes();
+            let before = text.iter().rev().take_while(|&&byte| byte == b'\\').count();
+            let escapes = std::iter::repeat_n('\\', before + 1);
+            self.reading.text.extend(escapes);
+        }
+        self.reading.text.push(c);
+        self.column += 1;
+    }
+
+    /// Whether `c` comes right after a mark, and would look better with a space.
+    fn follows_mark(&self, c: char) -> bool {
+        self.mark_end == Some(self.reading.text.len()) && !".,;:!?)]}".contains(c)
     }
 
     /// Whether `c` would seem to be part of the number that ended right before it.
@@ -1173,6 +1481,7 @@ impl<'a> Reader<'a> {
             }
             self.breaks = 0;
             self.space = false;
+            self.arrive();
             self.start_line();
             follows = false;
         }
@@ -1210,6 +1519,8 @@ impl<'a> Reader<'a> {
             self.column += 1;
         }
         self.space = false;
+        self.arrive();
+        let mut start = self.reading.text.len();
         if struck && !self.struck {
             self.reading.text.push_str("~~");
             self.struck = true;
@@ -1217,11 +1528,58 @@ impl<'a> Reader<'a> {
 
         if self.group_starts {
             self.group_starts = false;
-            let start = self.reading.text.len();
+            let mut new = self.groups.iter().rev();
+            // Everything on a button goes into its mark.
+            if !new
+                .by_ref()
+                .take_while(|group| group.start.is_none())
+                .any(|group| matches!(group.kind, GroupKind::Button { .. }))
+            {
+                start = self.reading.text.len();
+            }
             let new = self.groups.iter_mut().rev();
             for group in new.take_while(|group| group.start.is_none()) {
                 group.start = Some((start, follows));
             }
+        }
+    }
+
+    /// For landmarks that are waiting for the next character.
+    fn arrive(&mut self) {
+        let place = self.reading.text.len();
+        for landmark in [&mut self.main, &mut self.target, &mut self.named_target] {
+            landmark.arrive(place);
+        }
+    }
+
+    /// Notices where the page has its content, and what its address points to.
+    fn find_landmarks(&mut self, node: NodeId, element: &Element) {
+        let is_html = element.name.ns == ns!(html);
+        if self.main_node.is_none()
+            && is_html
+            && (element.name.local == local_name!("main")
+                || forms::get(element, "role")
+                    .is_some_and(|role| role.len() <= MAX_ROLE && role.trim() == "main"))
+        {
+            self.mains += 1;
+            self.main_node = Some(node);
+            if self.mains == 1 {
+                self.main = Landmark::Next;
+            }
+        }
+        let Some(wanted) = self.source.dom.target.as_deref() else {
+            return;
+        };
+        if matches!(self.target, Landmark::Missing)
+            && element.attribute(&local_name!("id")) == Some(wanted)
+        {
+            self.target = Landmark::Next;
+        } else if matches!(self.named_target, Landmark::Missing)
+            && is_html
+            && element.name.local == local_name!("a")
+            && element.attribute(&local_name!("name")) == Some(wanted)
+        {
+            self.named_target = Landmark::Next;
         }
     }
 
@@ -1267,19 +1625,40 @@ impl<'a> Reader<'a> {
             return;
         }
         self.has_image |= self.noscript.is_none();
+        if self.is_in_image_link() {
+            self.push_image_link();
+            return;
+        }
         let text = element.attribute(&local_name!("alt")).unwrap_or_default();
         self.leave_room(Width::Wide);
         self.push_text(node, &text[..text.floor_char_boundary(MAX_DESCRIPTION)]);
         self.leave_room(Width::Wide);
     }
 
-    fn anchor(&self, node: NodeId, element: &'a Element) -> Option<Anchor<'a>> {
+    fn anchor(
+        &self,
+        node: NodeId,
+        element: &'a Element,
+        number: Option<usize>,
+    ) -> Option<Anchor<'a>> {
+        // With a number, a click can say what is wrong with the address.
+        let unusable = number.map(|_| Anchor {
+            node,
+            start: self.reading.text.len(),
+            href: None,
+            is_same_page: false,
+            is_reference: false,
+            number,
+            image_name: self.image_name(node),
+        });
         let href = element.attribute(&local_name!("href"))?;
         // The same long one can be on many elements, if a tag is never closed.
         if href.len() > MAX_ADDRESS {
-            return None;
+            return unusable;
         }
-        let url = self.source.base.join(href).ok()?;
+        let Ok(url) = text::join(self.source.base, href, self.source.encoding) else {
+            return unusable;
+        };
         let page = self.source.url;
         let is_same_page = url[..url::Position::AfterQuery] == page[..url::Position::AfterQuery];
         // Some servers add something to the address that is not in the links.
@@ -1288,15 +1667,18 @@ impl<'a> Reader<'a> {
         Some(Anchor {
             node,
             start: self.reading.text.len(),
-            href,
+            href: Some(href),
             is_same_page,
             is_reference: url.fragment().is_some() && (is_same_page || is_same_path),
+            number,
+            image_name: unusable.and_then(|anchor| anchor.image_name),
         })
     }
 
     /// Where a link leads, if that is another page.
     fn address(&self, anchor: &Anchor) -> Option<String> {
-        let mut url = self.source.base.join(anchor.href).ok()?;
+        let url = text::join(self.source.base, anchor.href?, self.source.encoding);
+        let mut url = url.ok()?;
         // Names and passwords in addresses are mostly used to deceive.
         let _ = url.set_username("");
         let _ = url.set_password(None);
@@ -1304,6 +1686,20 @@ impl<'a> Reader<'a> {
             && !anchor.is_same_page
             && url.as_str().len() <= MAX_ADDRESS;
         is_useful.then(|| url.into())
+    }
+
+    /// The place of an address in the list, where it may be new.
+    fn place(&mut self, address: String) -> Option<usize> {
+        let next = self.known.len();
+        match self.known.get(&address) {
+            Some(&place) => Some(place),
+            None if self.address_bytes + address.len() > MAX_ADDRESSES => None,
+            None => {
+                self.address_bytes += address.len();
+                self.known.insert(address, next);
+                Some(next)
+            }
+        }
     }
 
     fn close_anchor(&mut self, anchor: Anchor) {
@@ -1317,33 +1713,349 @@ impl<'a> Reader<'a> {
         }
         let end = self.reading.text.len();
         if end == anchor.start {
-            return; // Nobody can see it.
+            // Nobody can see it, unless it has something in it that is not text.
+            if let Some(number) = anchor.number {
+                let address = self.address(&anchor);
+                let address = address.and_then(|address| self.place(address));
+                let name = anchor.image_name.unwrap_or_default();
+                let name = self.name(anchor.node, &name);
+                self.push_mark(number, &format!(" link{name}"), address);
+            }
+            return;
         }
-        if self
-            .reading
-            .links
-            .last()
-            .is_some_and(|link| link.end == end)
-        {
-            return; // It has a link inside that leads somewhere.
+        // Or it has a link inside that leads somewhere.
+        let is_last = self.reading.links.last().is_none_or(|link| link.end != end);
+        if !is_last && anchor.number.is_none() {
+            return;
         }
-        let Some(address) = self.address(&anchor) else {
+        let address = self.address(&anchor);
+        let address = address.and_then(|address| self.place(address));
+        if let Some(number) = anchor.number {
+            self.add_mark(number, false, address);
+        }
+        if let Some(address) = address.filter(|_| is_last) {
+            self.reading.links.push(Link { end, address });
+            // The number that is added here would come between a backslash and a `|`
+            // that has to have one.
+            self.space |= self.reading.text.ends_with('\\');
+        }
+    }
+
+    /// Adds a mark behind the text so far.
+    fn add_mark(&mut self, number: usize, is_off: bool, address: Option<usize>) {
+        let end = self.reading.text.len();
+        self.marks.push(PlacedMark {
+            range: end..end,
+            number,
+            is_off,
+            address,
+        });
+        // As for the numbers of links.
+        self.space |= self.reading.text.ends_with('\\');
+    }
+
+    /// Writes a mark as a word of its own. Everything in `inside` that is from the page
+    /// has to be [`quotable`].
+    fn push_mark(&mut self, number: usize, inside: &str, address: Option<usize>) {
+        self.space |= !self.reading.text.ends_with('(');
+        self.catch_up(false);
+        self.write_mark(number, inside, address);
+    }
+
+    fn write_mark(&mut self, number: usize, inside: &str, address: Option<usize>) {
+        let start = self.reading.text.len();
+        let is_cell = self.table.as_ref().is_some_and(|table| table.row.is_some());
+        for c in format!("[e{number}{inside}]").chars() {
+            self.push_visible(c, is_cell);
+        }
+        let end = self.reading.text.len();
+        self.marks.push(PlacedMark {
+            range: start..end,
+            number,
+            is_off: false,
+            address,
+        });
+        self.mark_end = Some(end);
+        self.filter = Filter::default();
+    }
+
+    /// Returns whether to go on with what is inside of a control.
+    fn open_control(&mut self, node: NodeId, element: &Element, number: usize) -> bool {
+        if forms::kind(element).is_none_or(|kind| kind == Control::Link) {
+            return true;
+        } else if element.name.local != local_name!("button") {
+            self.push_field(node, element, number);
+            return false;
+        }
+        if self.is_small_button(node) {
+            self.end_struck();
+            self.space |= !self.reading.text.ends_with('(');
+            self.open_group(node, GroupKind::Button { number });
+            self.is_on_button = true;
+            if self.one_line.is_none() {
+                self.one_line = Some(node);
+            }
+        } else {
+            self.large_buttons.push(LargeButton {
+                node,
+                number,
+                start: self.reading.text.len(),
+            });
+        }
+        true
+    }
+
+    /// Puts what is written on a button into its mark. `start` is where that starts, if
+    /// there is anything.
+    fn close_button(&mut self, node: NodeId, number: usize, start: Option<(usize, bool)>) {
+        self.is_on_button = false;
+        let Some((start, _)) = start else {
+            let name = self.name(node, "");
+            let inside = format!(" button{name}{}", self.off(node));
+            self.push_mark(number, &inside, None);
             return;
         };
-        let next = self.known.len();
-        let address = match self.known.get(&address) {
-            Some(&place) => place,
-            None if self.address_bytes + address.len() > MAX_ADDRESSES => return,
-            None => {
-                self.address_bytes += address.len();
-                self.known.insert(address, next);
-                next
+        self.end_struck();
+        let name = quotable(&self.reading.text[start..], MAX_NAME);
+        let removed = self.reading.text[start..].chars().count();
+        self.column = self.column.saturating_sub(removed);
+        self.reading.text.truncate(start);
+        // What these are about is gone.
+        (self.gap, self.glue, self.number_end) = (None, None, None);
+        for landmark in [&mut self.main, &mut self.target, &mut self.named_target] {
+            if let Landmark::At(place) = landmark {
+                *place = (*place).min(start);
             }
+        }
+        (self.space, self.kept_spaces) = (false, 0);
+        let name = self.name(node, &name);
+        let inside = format!(" button{name}{}", self.off(node));
+        self.write_mark(number, &inside, None);
+    }
+
+    fn close_large_button(&mut self, button: &LargeButton) {
+        let is_off = !self.off(button.node).is_empty();
+        if button.start == self.reading.text.len() {
+            let name = self.name(button.node, "");
+            let inside = format!(" button{name}{}", self.off(button.node));
+            self.push_mark(button.number, &inside, None);
+        } else {
+            self.add_mark(button.number, is_off, None);
+        }
+    }
+
+    /// How marks say that a control is turned off.
+    fn off(&self, node: NodeId) -> &'static str {
+        let states = self.states.as_ref();
+        if states.is_some_and(|states| states.is_off(node)) {
+            ", disabled"
+        } else {
+            ""
+        }
+    }
+
+    /// A name for the mark of a link or button, with a space in front of it: `own`, or
+    /// what the page says about it, or about an icon in it.
+    fn name(&self, node: NodeId, own: &str) -> String {
+        let written = |name: &str| {
+            let name = quotable(name, MAX_NAME);
+            (!name.is_empty()).then(|| format!(" \"{name}\""))
         };
-        self.reading.links.push(Link { end, address });
-        // The number that is added here would come between a backslash and a `|` that
-        // has to have one.
-        self.space |= self.reading.text.ends_with('\\');
+        let dom = self.source.dom;
+        let hint = |data: &NodeData| match data {
+            NodeData::Element(element) => HINTS
+                .iter()
+                .filter_map(|name| forms::get(element, name))
+                .find_map(written),
+            _ => None,
+        };
+        let icon = || {
+            let mut icon = None;
+            let _ = self.look_inside(node, |id, data| {
+                icon = hint(data).or_else(|| written(&icon_title(dom, id)?));
+                icon.is_none().then_some(())
+            });
+            icon
+        };
+        let name = written(own).or_else(|| hint(&dom.node(node).data));
+        name.or_else(icon).unwrap_or_default()
+    }
+
+    /// The name of a field for a mark, if it is not already in the text around it.
+    fn field_name(&self, node: NodeId, element: &Element, attributes: &[&str]) -> String {
+        let text = &self.reading.text;
+        // Names of other fields are not about this one.
+        let mark = self.marks.last().map_or(0, |mark| mark.range.end);
+        let start = text.ceil_char_boundary(text.len().saturating_sub(2 * MAX_NAME).max(mark));
+        let before = text[start..].to_lowercase();
+        let after = self.text_after(node);
+        let after = after[..after.floor_char_boundary(2 * MAX_NAME)].to_lowercase();
+        let names = attributes
+            .iter()
+            .filter_map(|name| forms::get(element, name));
+        let mut names = names.map(|name| quotable(name, MAX_NAME));
+        let name = names.find(|name| {
+            let same = name.to_lowercase();
+            !name.is_empty() && !before.contains(&same) && !after.starts_with(&same)
+        });
+        name.map_or(String::new(), |name| format!(" \"{name}\""))
+    }
+
+    /// Writes what a field is and what is in it. Passwords are never written.
+    fn push_field(&mut self, node: NodeId, element: &Element, number: usize) {
+        let Some(kind) = forms::kind(element) else {
+            return;
+        };
+        let dom = self.source.dom;
+        let states = self.states.as_ref();
+        let is_on = states.is_some_and(|states| states.is_on(node, element));
+        let is_on = if is_on { "on" } else { "off" };
+        let off = self.off(node);
+        let quoted = |text: &str| format!("\"{}\"", quotable(text, MAX_NAME));
+        let name = || self.field_name(node, element, &["placeholder", HINTS[0], HINTS[1]]);
+        let title = || self.field_name(node, element, &HINTS);
+        let inside = match kind {
+            Control::Link => return,
+            Control::Submit | Control::Reset | Control::Button => {
+                let name = self.name(node, forms::button_name(element));
+                format!("button{name}{off}")
+            }
+            Control::Text => {
+                let value = quoted(&forms::value(element));
+                format!("text{}{off} = {value}", name())
+            }
+            Control::TextArea => format!("area{}{off} = {}", name(), quoted(&dom.text(node))),
+            Control::Password => format!("password{}{off}", name()),
+            Control::Checkbox => format!("checkbox{} {is_on}{off}", title()),
+            Control::Radio => format!("radio{} {is_on}{off}", title()),
+            Control::File => format!("file{}{off}", title()),
+            Control::Select => format!("select{}{off} = {}", title(), self.options(node, element)),
+        };
+        self.push_mark(number, &format!(" {inside}"), None);
+    }
+
+    /// What is chosen in a `<select>`, and some of what else could be.
+    fn options(&self, node: NodeId, select: &Element) -> String {
+        let Source { dom, styles, .. } = self.source;
+        let options = forms::options(dom, node);
+        let chosen = forms::chosen(select, &options);
+        let name = |place: usize, most: usize| quotable(&options[place].name(dom), most);
+        let visible = visible_inside(dom, styles, node);
+        let is_other = |place: &usize| {
+            let option = &options[*place];
+            !option.is_off && visible.contains(&option.node) && chosen.binary_search(place).is_err()
+        };
+        let others = (0..options.len()).filter(is_other);
+        let others = forms::listed(others.map(|place| name(place, MAX_OPTION)), MAX_OPTIONS);
+        let chosen = chosen.iter().map(|&place| name(place, MAX_NAME));
+        let mut text = forms::listed(chosen, MAX_OPTIONS);
+        if text.is_empty() {
+            text.push_str("\"\"");
+        }
+        if !others.is_empty() {
+            text.push_str(" of ");
+            text.push_str(&others);
+        }
+        text
+    }
+
+    /// Goes through what can be seen in a button or link. Stops with `None` if `look`
+    /// does, and if there is too much for a few words or an image.
+    fn look_inside(
+        &self,
+        node: NodeId,
+        mut look: impl FnMut(NodeId, &'a NodeData) -> Option<()>,
+    ) -> Option<()> {
+        let dom = self.source.dom;
+        let mut next = dom.next_inside(node, node, true);
+        for _ in 0..MAX_BUTTON_NODES {
+            let Some(id) = next else { return Some(()) };
+            let data = &dom.node(id).data;
+            let mut descend = true;
+            if let NodeData::Element(element) = data {
+                let is_hidden = self.is_unseen(id);
+                // Drawings are never shown, but can have a title.
+                if is_hidden && element.name.ns != ns!(svg) {
+                    next = dom.next_inside(node, id, false);
+                    continue;
+                } else if forms::kind(element).is_some() {
+                    return None;
+                }
+                descend = !is_never_text(element);
+            }
+            look(id, data)?;
+            next = dom.next_inside(node, id, descend);
+        }
+        None
+    }
+
+    /// Whether a button only has a few words on it.
+    fn is_small_button(&self, button: NodeId) -> bool {
+        let mut length = 0;
+        let small = self.look_inside(button, |_, data| {
+            let text = match data {
+                NodeData::Text(text) => text,
+                NodeData::Element(element) if element.name.local == local_name!("img") => {
+                    forms::get(element, "alt").unwrap_or_default()
+                }
+                NodeData::Element(element) => {
+                    let is_large = heading_level(element).is_some()
+                        || matches!(
+                            &*element.name.local,
+                            "blockquote" | "dl" | "math" | "menu" | "ol" | "pre" | "table" | "ul"
+                        );
+                    return (!is_large).then_some(());
+                }
+                _ => return Some(()),
+            };
+            length += count_visible(&text[..text.floor_char_boundary(MAX_DESCRIPTION)]);
+            (length <= MAX_NAME && text.len() <= MAX_DESCRIPTION).then_some(())
+        });
+        small.is_some()
+    }
+
+    /// What the images in a link say, if there is nothing else in it that can be seen.
+    fn image_name(&self, link: NodeId) -> Option<String> {
+        let mut name = String::new();
+        self.look_inside(link, |_, data| {
+            match data {
+                NodeData::Text(text) => {
+                    let is_empty = text.len() <= MAX_DESCRIPTION && text.trim().is_empty();
+                    return is_empty.then_some(());
+                }
+                NodeData::Element(image)
+                    if image.name.local == local_name!("img") && !is_tracker(image) =>
+                {
+                    let text = forms::get(image, "alt").unwrap_or_default();
+                    name.push_str(&text[..text.floor_char_boundary(MAX_DESCRIPTION)]);
+                    name.push(' ');
+                }
+                _ => {}
+            }
+            Some(())
+        })?;
+        Some(name)
+    }
+
+    /// Whether the image that comes next is in a link where it becomes part of the mark.
+    fn is_in_image_link(&self) -> bool {
+        let link = self.anchors.last();
+        link.is_some_and(|link| link.image_name.is_some())
+    }
+
+    /// Writes the mark of a link with nothing but images where the first of them is.
+    fn push_image_link(&mut self) {
+        let Some(mut anchor) = self.anchors.pop() else {
+            return;
+        };
+        if let Some(number) = anchor.number.take() {
+            let address = self.address(&anchor);
+            let address = address.and_then(|address| self.place(address));
+            let name = anchor.image_name.as_deref().unwrap_or_default();
+            let name = self.name(anchor.node, name);
+            self.push_mark(number, &format!(" link{name}"), address);
+        }
+        self.anchors.push(anchor);
     }
 
     fn open_group(&mut self, node: NodeId, kind: GroupKind) {
@@ -1477,12 +2189,16 @@ impl<'a> Reader<'a> {
             GroupKind::Radicand => ("(", ")"),
             GroupKind::Choice if is_simple => (" choose ", ""),
             GroupKind::Choice => (" choose (", ")"),
+            GroupKind::Button { .. } => return,
             GroupKind::Root if is_simple => ("√", ""),
             GroupKind::Root => ("√(", ")"),
             GroupKind::Degree => ("^(1/", ")"),
         };
         let old_end = self.reading.text.len();
         self.reading.text.push_str(after);
+        if !after.is_empty() {
+            self.move_mark_behind(start, old_end);
+        }
         let end = self.reading.text.len() + before.len();
         // Or e^a x would become e^ax, which is something else.
         let is_open = before.ends_with(['^', '_']) && after.is_empty();
@@ -1498,7 +2214,20 @@ impl<'a> Reader<'a> {
             return;
         }
         self.reading.text.insert_str(start, before);
-        self.move_links(start, before.len());
+        self.move_places(start, before.len());
+    }
+
+    /// Moves the mark of a link behind the bracket that was just written at `old_end`, as
+    /// in `1995[1][e12]`, if there is no other mark from `start` on.
+    fn move_mark_behind(&mut self, start: usize, old_end: usize) {
+        let end = self.reading.text.len();
+        let mut marks = self.marks.iter_mut().rev();
+        if let Some(last) = marks.next()
+            && last.range == (old_end..old_end)
+            && marks.next().is_none_or(|other| other.range.end <= start)
+        {
+            last.range = end..end;
+        }
     }
 
     /// Whether a page that does not say the currency calls what is around `node` a price.
@@ -1800,6 +2529,202 @@ impl<'a> Reader<'a> {
         }
         false
     }
+}
+
+/// Writes the marks that belong behind text, and moves everything after them.
+fn write_marks(reading: &mut Reading, mut marks: Vec<PlacedMark>) {
+    let old = std::mem::take(&mut reading.text);
+    let mut text = String::with_capacity(old.len() + 8 * marks.len());
+    let mut written = 0;
+    // Each place where something was added, and how much that is with all before it.
+    let mut added: Vec<(usize, usize)> = Vec::new();
+    for mark in &mut marks {
+        let place = mark.range.start;
+        if !mark.range.is_empty() {
+            let moved = added.last().map_or(0, |(_, moved)| *moved);
+            mark.range = place + moved..mark.range.end + moved;
+            continue;
+        }
+        text.push_str(&old[written..place]);
+        written = place;
+        let is_first = added.last().is_none_or(|(last, _)| *last != place);
+        let code = reading.code.binary_search_by_key(&place, |code| code.end);
+        if is_first && code.is_ok() {
+            // The line that ends the code has to stay as it is.
+            let line = old[..place].rfind('\n').map_or(0, |end| end + 1);
+            text.push('\n');
+            text.push_str(old[line..place].trim_end_matches('`'));
+        }
+        let start = text.len();
+        let off = if mark.is_off { ", disabled" } else { "" };
+        text.push_str(&format!("[e{}{off}]", mark.number));
+        mark.range = start..text.len();
+        added.push((place, text.len() - place));
+    }
+    text.push_str(&old[written..]);
+    reading.text = text;
+
+    // What ends at a place stays in front of what was added there.
+    let moved = |place: usize, is_end: bool| {
+        let after = added.partition_point(|(at, _)| *at < place || (*at == place && !is_end));
+        let moved = after.checked_sub(1).map_or(0, |last| added[last].1);
+        place + moved
+    };
+    for link in &mut reading.links {
+        link.end = moved(link.end, true);
+    }
+    for code in &mut reading.code {
+        *code = moved(code.start, false)..moved(code.end, true);
+    }
+    reading.main = reading.main.map(|place| moved(place, false));
+    reading.target = reading.target.map(|place| moved(place, false));
+    let marks = marks.into_iter().map(|mark| Mark {
+        range: mark.range,
+        number: mark.number,
+        address: mark.address,
+    });
+    reading.marks = marks.collect();
+}
+
+/// The elements in `node` that are not hidden.
+pub(crate) fn visible_inside(dom: &Dom, styles: &Styles, node: NodeId) -> HashSet<NodeId> {
+    let mut visible = HashSet::new();
+    let mut next = dom.next_inside(node, node, true);
+    while let Some(id) = next {
+        let is_element = matches!(dom.node(id).data, NodeData::Element(_));
+        let is_shown = is_element && !styles.is_hidden_by_itself(id);
+        visible.extend(is_shown.then_some(id));
+        next = dom.next_inside(node, id, is_shown);
+    }
+    visible
+}
+
+/// Changes what looks like a mark and is from the page, or the page could have an AI
+/// click on something else than it reads about. Everything stays in its place.
+fn replace_fakes(reading: &mut Reading) {
+    let old = &reading.text;
+    let mut text = String::new();
+    let mut written = 0;
+    let mut marks = reading.marks.iter().map(|mark| mark.range.start).peekable();
+    let mut chars = old.char_indices();
+    while let Some((start, open)) = chars.next() {
+        while marks.next_if(|&mark| mark < start).is_some() {}
+        if !is_opening(open) || marks.peek() == Some(&start) {
+            continue;
+        }
+        let Some(close) = fake_end(&old[chars.offset()..]) else {
+            continue;
+        };
+        let mut change = |place: usize, old_bracket: char, narrow: &str, wide: &str| {
+            text.push_str(&old[written..place]);
+            let length = old_bracket.len_utf8();
+            // All of these take three bytes, as do all that look like them.
+            text.push_str(if length == 1 { narrow } else { wide });
+            written = place + length;
+        };
+        change(start, open, "(", "（");
+        if let Some((place, close)) = close {
+            change(chars.offset() + place, close, ")", "）");
+        }
+    }
+    if written > 0 {
+        text.push_str(&old[written..]);
+        reading.text = text;
+    }
+}
+
+/// Whether `text`, which comes after an opening bracket, goes on like a mark. Then this
+/// returns where the closing bracket is, if that comes right after the number.
+fn fake_end(text: &str) -> Option<Option<(usize, char)>> {
+    // Spaces can be very narrow on the page, and it can have crossed out some of this.
+    // The others do not show by themselves, or only change how the character before them
+    // looks.
+    let is_nothing = |c: char| {
+        matches!(
+            c,
+            ' ' | '\n' | '~' | '\u{2800}' | '\u{3164}' | '\u{FFA0}' | '\u{FFFC}'
+        ) || c.width() == Some(0)
+    };
+    let visible = text.char_indices().filter(|&(_, c)| !is_nothing(c));
+    let mut visible = visible.peekable();
+    visible.next_if(|&(_, c)| is_e(c))?;
+    let mut has_digit = false;
+    while let Some((_, c)) = visible.next_if(|&(_, c)| c.is_numeric() || is_like_digit(c)) {
+        has_digit |= c.is_numeric();
+    }
+    let close = visible.next_if(|&(_, c)| is_closing(c));
+    has_digit.then_some(close)
+}
+
+pub(crate) fn is_opening(c: char) -> bool {
+    matches!(
+        c,
+        '[' | '［'
+            | '⁅'
+            | '❲'
+            | '⟦'
+            | '⟬'
+            | '⦋'
+            | '⦍'
+            | '⦏'
+            | '〔'
+            | '【'
+            | '〘'
+            | '〚'
+            | '﹝'
+            | '〖'
+            | '⦅'
+            | '⦗'
+            | '﹇'
+    )
+}
+
+pub(crate) fn is_closing(c: char) -> bool {
+    matches!(
+        c,
+        ']' | '］'
+            | '⁆'
+            | '❳'
+            | '⟧'
+            | '⟭'
+            | '⦌'
+            | '⦎'
+            | '⦐'
+            | '〕'
+            | '】'
+            | '〙'
+            | '〛'
+            | '﹞'
+            | '〗'
+            | '⦆'
+            | '⦘'
+            | '﹈'
+    )
+}
+
+/// Whether `c` looks like an e, small or large, also with an accent.
+fn is_e(c: char) -> bool {
+    // The letters for formulas come in alphabets of 52, and the Greek ones of 58.
+    let is_for_formulas = |c: char| match c {
+        '\u{1D400}'..='\u{1D6A3}' => matches!((c as u32 - 0x1D400) % 52, 4 | 30),
+        '\u{1D6A8}'..='\u{1D7C9}' => matches!((c as u32 - 0x1D6A8) % 58, 4 | 30 | 52),
+        _ => false,
+    };
+    matches!(c,
+        'e' | 'E' | 'ｅ' | 'Ｅ' | 'È'..='Ë' | 'è'..='ë' | 'Ē'..='ě' | 'Ǝ' | 'ǝ' | 'Ȅ'..='ȇ'
+        | 'Ȩ' | 'ȩ' | 'Ɇ' | 'ɇ' | 'Ḕ'..='ḝ' | 'Ẹ'..='ệ' | 'ᴇ' | 'ᵉ' | 'ₑ' | 'ᴱ'
+        | 'Ε' | 'Έ' | 'ε' | 'έ' | 'ϵ' | 'Е' | 'е' | 'Ѐ' | 'ѐ' | 'Ё' | 'ё' | 'Є' | 'є' | 'ҽ' | 'Ҽ'
+        | 'Ꭼ' | 'ꭼ' | 'ⴹ' | 'ꓰ' | '℮' | 'ℯ' | 'ℰ' | 'ⅇ' | '∊' | 'ꬲ' | 'Ⓔ' | 'ⓔ' | '⒠'
+        | '🄔' | '🄴' | '🅔' | '🅴' | '🇪' | 'ɛ' | 'Ɛ' | 'ⲉ' | 'Ⲉ' | 'ə' | 'Ə' | 'ә' | 'Ә' | '∈')
+        || is_for_formulas(c)
+}
+
+/// Whether `c` looks like a 0 or 1, but is a letter.
+fn is_like_digit(c: char) -> bool {
+    matches!(
+        c,
+        'l' | 'I' | 'O' | 'o' | 'Ι' | 'Ο' | 'ο' | 'І' | 'О' | 'о' | 'ǀ' | 'ｌ' | 'Ｉ' | 'Ｏ' | 'ｏ'
+    )
 }
 
 impl Table {
@@ -2226,6 +3151,22 @@ fn needs_script(dom: &Dom, text: &str, readable: usize, has_image: bool) -> bool
         || (readable < MAX_SHELL && asks_for_script())
 }
 
+/// The title at the start of a drawing.
+fn icon_title(dom: &Dom, node: NodeId) -> Option<String> {
+    let is_svg = |id: NodeId, name: LocalName| {
+        matches!(&dom.node(id).data, NodeData::Element(element)
+            if element.name.ns == ns!(svg) && element.name.local == name)
+    };
+    let first = dom
+        .node(node)
+        .first_child
+        .filter(|_| is_svg(node, local_name!("svg")));
+    let children = std::iter::successors(first, |&child| dom.node(child).next_sibling);
+    let mut children = children.take(MAX_NEAR);
+    let title = children.find(|&child| is_svg(child, local_name!("title")))?;
+    Some(dom.text(title))
+}
+
 /// Whether an image is only there to see who reads the page.
 fn is_tracker(image: &Element) -> bool {
     let is_tiny = |name: &LocalName| {
@@ -2263,7 +3204,9 @@ mod tests {
             styles: &styles,
             url,
             base: url,
+            encoding: encoding_rs::UTF_8,
             form: Form::Html,
+            marks: None,
         };
         read_up_to(max_text, &source)
     }
@@ -2574,6 +3517,40 @@ mod tests {
         ] {
             assert_eq!(text(&format!("{css}<div>{html}")), expected, "{html}");
         }
+    }
+
+    #[test]
+    fn invisible_boxes_are_left_out() {
+        let text = |html: &str| {
+            let css = "<style>.h { visibility: hidden } .v { visibility: visible }</style>";
+            let reading = reading(&format!("{css}{html}"));
+            (reading.text, reading.hidden)
+        };
+        let expect = |text: &str, hidden| (text.to_owned(), hidden);
+        assert_eq!(text("<p>a<p class=h>secret<p>b"), expect("a\n\nb", 6));
+        // They take up room, so numbers next to them stay apart.
+        assert_eq!(text("1<span class=h>.</span>99"), expect("1 99", 1));
+        assert_eq!(
+            text("1<span class=h>, <b>x</b></span>99"),
+            expect("1 99", 2)
+        );
+        // What is inside can be visible again.
+        let nested = "<div class=h>no <b class=v>yes <i class=h>no</i></b> <u>no</u></div>";
+        assert_eq!(text(nested), expect("yes", 6));
+        assert_eq!(text("<p>a<img class=h alt=secret>b").0, "a b");
+        assert_eq!(text("<p class=h><a href=/x>link</a>"), expect("", 4));
+        let table = "<table><tr><th>a<th>b<tr><td class=h>1<td>2</table>";
+        assert!(text(table).0.ends_with("| | 2 |"), "{}", text(table).0);
+        // Some pages only show anything once their script runs.
+        assert_eq!(text("<body class=h><p>all"), expect("all", 0));
+
+        // Looking for what is visible does not start again for every element.
+        let start = std::time::Instant::now();
+        let deep = "<div class=h><div>".repeat(2_000) + "<b class=v>x</b>";
+        assert_eq!(text(&deep).0, "x");
+        let many = "<i class=h><i class=v>".repeat(1_000) + "x";
+        text(&many);
+        assert!(start.elapsed().as_secs() < 20);
     }
 
     #[test]
@@ -3412,6 +4389,603 @@ mod tests {
                 assert!(
                     address.bytes().all(|byte| byte.is_ascii_graphic()),
                     "{address:?}"
+                );
+            }
+            let mut start = 0;
+            for link in &reading.links {
+                assert!(
+                    link.end >= start && text.is_char_boundary(link.end),
+                    "{html:?}"
+                );
+                start = link.end;
+            }
+        }
+    }
+
+    /// Reads a page with a mark for every control, and checks what has to be true for
+    /// every page.
+    fn marked_at(url: &Url, html: &str, target: Option<&str>) -> Reading {
+        let mut dom = html::parse(html.as_bytes()).unwrap();
+        dom.open_details();
+        dom.target = target.map(str::to_owned);
+        let styles = Styles::new(&dom, &HashMap::new(), &Fonts::none());
+        let marks = Marks::new(&forms::controls(&dom), 1);
+        let source = Source {
+            dom: &dom,
+            styles: &styles,
+            url,
+            base: url,
+            encoding: encoding_rs::UTF_8,
+            form: Form::Html,
+            marks: Some(&marks),
+        };
+        let reading = read_up_to(MAX_TEXT, &source);
+        check_marks(&reading, html);
+        reading
+    }
+
+    fn marked(html: &str) -> Reading {
+        marked_at(&Url::parse("https://a.test/page?q").unwrap(), html, None)
+    }
+
+    fn check_marks(reading: &Reading, html: &str) {
+        let text = &reading.text;
+        let mut end = 0;
+        for mark in &reading.marks {
+            assert!(mark.range.start >= end, "{html:?}\n{text:?}");
+            end = mark.range.end;
+            let written = &text[mark.range.clone()];
+            let rest = written.strip_prefix(&format!("[e{}", mark.number));
+            let rest = rest.and_then(|rest| rest.strip_suffix("]"));
+            let rest = rest.unwrap_or_else(|| panic!("{html:?}\n{text:?}\n{written:?}"));
+            assert!(
+                rest.is_empty() || rest.starts_with([' ', ',']),
+                "{written:?}"
+            );
+            assert!(!rest.contains(['[', ']', '\n']), "{html:?}\n{written:?}");
+            assert_eq!(rest.matches('"').count() % 2, 0, "{html:?}\n{written:?}");
+            let address = mark.address.is_none_or(|a| a < reading.addresses.len());
+            assert!(address, "{html:?}");
+        }
+        // Nothing else looks like one.
+        for (place, _) in text.match_indices(['[', '［', '【']) {
+            let plain: String = text[place..]
+                .chars()
+                .filter(|&c| c != ' ' && c.width() != Some(0))
+                .take(3)
+                .collect();
+            let mut plain = plain.chars().skip(1);
+            let is_like_mark = plain.next().is_some_and(|c| "eEеЕｅé".contains(c))
+                && plain.next().is_some_and(char::is_numeric);
+            let is_mark = reading.marks.iter().any(|mark| mark.range.start == place);
+            assert_eq!(is_like_mark, is_mark, "{html:?}\n{text:?}\n{place}");
+        }
+        for code in &reading.code {
+            let code = &text[code.clone()];
+            assert!(code.starts_with("```") && code.ends_with("```"), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn links_get_a_mark_behind_their_text() {
+        for (html, expected) in [
+            ("<p>See <a href=/b>the page </a>now", "See the page[e1] now"),
+            (
+                "<a href=#part>a</a> <a href=mailto:a@b.test>b</a> <a href=javascript:x()>c</a> \
+                 <a href=https://>d</a>",
+                "a[e1] b[e2] c[e3] d[e4]",
+            ),
+            ("<a name=x>a</a> <a href>b</a>", "a b[e1]"),
+            // Hidden ones have a number, but no mark.
+            ("<a href=/b hidden>a</a><a href=/c>b</a>", "b[e2]"),
+            ("<h2>A <a href=/b>title</a></h2>c", "## A title[e1]\n\nc"),
+            (
+                "<ul><li><a href=/b>a</a><li><a href=/c>b</a></ul>",
+                "- a[e1]\n- b[e2]",
+            ),
+            ("<s><a href=/b>a</a></s>", "~~a[e1]~~"),
+            // Numbers stay what they are.
+            ("10<sup><a href=/b>6</a></sup> m", "10^6[e1] m"),
+            ("1995<sup><a href=#n>1</a></sup>.", "1995[1][e1]."),
+            ("1995<a href=#n><sup>1</sup></a>.", "1995[1][e1]."),
+            (
+                "50<sup><a href=#a>1</a>, <a href=#b>2</a></sup> men",
+                "50[1[e1], 2[e2]] men",
+            ),
+            ("<p><sup><a href=#a>1</a></sup>2015 data", "1[e1] 2015 data"),
+            ("$379<a href=/b><sup>00</sup></a>", "$379.00[e1]"),
+            (
+                "<a href=/b>x<object><a href=/c>y</a></object></a>",
+                "xy[e2][e1]",
+            ),
+        ] {
+            assert_eq!(marked(html).text, expected, "{html}");
+        }
+        let reading = marked("<a href=/b>a</a> <a href=#c>b</a> <a href=/b>c</a>");
+        assert_eq!(reading.addresses, ["https://a.test/b"]);
+        let places: Vec<_> = reading.marks.iter().map(|mark| mark.address).collect();
+        assert_eq!(places, [Some(0), None, Some(0)]);
+        let ends: Vec<_> = reading.links.iter().map(|link| link.end).collect();
+        assert_eq!(ends, [1, reading.text.find("c[").unwrap() + 1]);
+        let long = format!("<a href='/{}'>a</a>", "x".repeat(MAX_ADDRESS));
+        assert_eq!(marked(&long).text, "a[e1]");
+    }
+
+    #[test]
+    fn links_without_text_say_what_they_are() {
+        for (html, expected) in [
+            (
+                "a<a href=/b><img src=c alt='Next  page'></a>b",
+                "a [e1 link \"Next page\"] b",
+            ),
+            (
+                "<a href=/b><div><img src=c alt=A></div><img src=c alt=B></a>c",
+                "[e1 link \"A B\"]\nc",
+            ),
+            (
+                "<a href=/b aria-label=Menu><svg/></a>",
+                "[e1 link \"Menu\"]",
+            ),
+            ("<a href=/b title=Top><img src=c></a>", "[e1 link \"Top\"]"),
+            ("a <a href=/b></a> c", "a [e1 link] c"),
+            (
+                "<a href=/b><div title=Upvote></div></a> <a href=/b><svg><path/><title>Home\
+                 </title></svg></a> <button><i aria-label=Menu></i></button>",
+                "[e1 link \"Upvote\"] [e2 link \"Home\"] [e3 button \"Menu\"]",
+            ),
+            ("<a href=/b><span hidden>x</span></a>", "[e1 link]"),
+            (
+                "<a href=/b style='font-size: 0' title=Shop>x</a>",
+                "[e1 link \"Shop\"]",
+            ),
+            // With text, the description is part of it.
+            ("<a href=/b><img src=c alt=A> b</a>", "A b[e1]"),
+        ] {
+            assert_eq!(marked(html).text, expected, "{html}");
+        }
+        let reading = marked("<a href=/b><img src=c alt=A></a>");
+        assert_eq!(reading.marks[0].address, Some(0));
+    }
+
+    #[test]
+    fn fields_show_what_is_in_them() {
+        for (html, expected) in [
+            (
+                "Name: <input name=q placeholder='Search Wikipedia' value=rust>",
+                "Name: [e1 text \"Search Wikipedia\" = \"rust\"]",
+            ),
+            ("<input type=search>", "[e1 text = \"\"]"),
+            ("Email<input placeholder=email>", "Email [e1 text = \"\"]"),
+            (
+                "Email<input placeholder=email title='Your address'>",
+                "Email [e1 text \"Your address\" = \"\"]",
+            ),
+            (
+                "<input title=Count> <input title=Count>",
+                "[e1 text \"Count\" = \"\"] [e2 text \"Count\" = \"\"]",
+            ),
+            ("<input type=password value=secret>x", "[e1 password] x"),
+            (
+                "<textarea aria-label=Note>\na\n b</textarea>",
+                "[e1 area \"Note\" = \"a b\"]",
+            ),
+            (
+                "Yes<input type=checkbox>No <input type=checkbox checked>",
+                "Yes [e1 checkbox off] No [e2 checkbox on]",
+            ),
+            (
+                "<input type=checkbox aria-label='All rows'> <input type=checkbox title=a>A",
+                "[e1 checkbox \"All rows\" off] [e2 checkbox off] A",
+            ),
+            (
+                "<input type=radio name=a checked> <input type=radio name=a checked>",
+                "[e1 radio off] [e2 radio on]",
+            ),
+            ("<input type=file>.", "[e1 file]."),
+            ("<input type=hidden value=x>a", "a"),
+            ("4<input>2", "4 [e1 text = \"\"] 2"),
+            ("(<input type=radio>)", "([e1 radio off])"),
+            (
+                "<input type=number value=12x> <input type=number value=12>",
+                "[e1 text = \"\"] [e2 text = \"12\"]",
+            ),
+            (
+                "<p>a</p><input style='display: block'>b",
+                "a\n\n[e1 text = \"\"]\nb",
+            ),
+            // Nobody can use these.
+            ("a<input hidden>b", "ab"),
+            ("a <input style='width: 1px; height: 1px'>b", "a b"),
+            ("<p hidden><input><select></select></p>a", "a"),
+            ("<select style='display: none'><option>a</select>b", "b"),
+        ] {
+            assert_eq!(marked(html).text, expected, "{html}");
+        }
+        let long = marked(&format!("<input value='{}'>", "é".repeat(1000))).text;
+        assert_eq!(long, format!("[e1 text = \"{}…\"]", "é".repeat(MAX_NAME)));
+    }
+
+    #[test]
+    fn lists_of_options_show_some_of_them() {
+        let many: String = (0..200).map(|i| format!("<option>Land {i}")).collect();
+        let first: Vec<_> = (1..11).map(|i| format!("\"Land {i}\"")).collect();
+        let many_text = format!(
+            "[e1 select = \"Land 0\" of {} and 189 more]",
+            first.join(", ")
+        );
+        let long = format!("<option>a<option>{}", "b".repeat(100));
+        let long_text = format!("[e1 select = \"a\" of \"{}…\"]", "b".repeat(MAX_OPTION));
+        for (html, expected) in [
+            (
+                "<option>Malaysia<option selected>Indonesia<option>Brunei",
+                "[e1 select = \"Indonesia\" of \"Malaysia\", \"Brunei\"]",
+            ),
+            (
+                "<option disabled selected hidden>Choose…<option hidden>a<option disabled>b\
+                 <option label=C>c",
+                "[e1 select = \"Choose…\" of \"C\"]",
+            ),
+            (
+                "<optgroup label=A disabled><option>a</optgroup><optgroup><option>b<option>c",
+                "[e1 select = \"b\" of \"c\"]",
+            ),
+            (
+                "<option>a<optgroup hidden><option>b</optgroup><option>c",
+                "[e1 select = \"a\" of \"c\"]",
+            ),
+            ("<option>a", "[e1 select = \"a\"]"),
+            ("", "[e1 select = \"\"]"),
+            (&many, &many_text),
+            (&long, &long_text),
+        ] {
+            let html = format!("<select>{html}</select>");
+            assert_eq!(marked(&html).text, expected, "{html}");
+        }
+        let several = "a<select multiple title=Size><option selected>S<option>M\
+            <option selected>L</select>b";
+        assert_eq!(
+            marked(several).text,
+            "a [e1 select \"Size\" = \"S\", \"L\" of \"M\"] b"
+        );
+        let none = "<select size=3><option>S</select>";
+        assert_eq!(marked(none).text, "[e1 select = \"\" of \"S\"]");
+        let block = "a<select style='display: block'><option>b</select>c";
+        assert_eq!(marked(block).text, "a\n[e1 select = \"b\"]\nc");
+    }
+
+    #[test]
+    fn buttons_have_their_text_in_the_mark() {
+        let long = "word ".repeat(60);
+        for (html, expected) in [
+            ("a<button>Cari</button>b", "a [e1 button \"Cari\"] b"),
+            ("a <button> Cari </button>.", "a [e1 button \"Cari\"]."),
+            (
+                "<button>A</button><button>B</button>",
+                "[e1 button \"A\"] [e2 button \"B\"]",
+            ),
+            (
+                "<button><svg></svg><div>Add</div><div>to <b>cart</b></div></button>b",
+                "[e1 button \"Add to cart\"] b",
+            ),
+            (
+                "x<button><img src=a alt=Save></button>",
+                "x [e1 button \"Save\"]",
+            ),
+            (
+                "x<button title=Menu><svg></svg></button>y",
+                "x [e1 button \"Menu\"] y",
+            ),
+            ("<button></button>", "[e1 button]"),
+            (
+                "<button>Buy <s>$5</s> $4</button>",
+                "[e1 button \"Buy ~~$5~~ $4\"]",
+            ),
+            ("<button><s>$5</s> $4</button>", "[e1 button \"~~$5~~ $4\"]"),
+            (
+                "<s>a <button>b</button> c</s>",
+                "~~a~~ [e1 button \"~~b~~\"] ~~c~~",
+            ),
+            (
+                "x<sup><button><s>2</s></button></sup>",
+                "x [e1 button \"~~2~~\"]",
+            ),
+            (
+                "<button>10<sup>6</sup><span hidden>x</span></button>",
+                "[e1 button \"10^6\"]",
+            ),
+            (
+                "<blockquote><p>a</p><button>b<br>c</button></blockquote>",
+                "> a\n\n> [e1 button \"b c\"]",
+            ),
+            (
+                "<form><input type=submit><input type=reset><input type=button value=Go>\
+                 <input type=image alt=Find><input type=submit value='' title=x>",
+                "[e1 button \"Submit\"] [e2 button \"Reset\"] [e3 button \"Go\"] \
+                 [e4 button \"Find\"] [e5 button \"x\"]",
+            ),
+            (
+                "<fieldset disabled><button>A</button><input value=b><select><option>c</select>\
+                 <input type=checkbox><input type=password></fieldset>",
+                "[e1 button \"A\", disabled] [e2 text, disabled = \"b\"] \
+                 [e3 select, disabled = \"c\"] [e4 checkbox off, disabled] \
+                 [e5 password, disabled]",
+            ),
+            // Too much for a name.
+            (
+                "<button><h3>Plan A</h3><p>All of it</button>c",
+                "### Plan A\n\nAll of it[e1]\n\nc",
+            ),
+            (
+                &format!("<button disabled>{long}</button>b"),
+                &format!("{}[e1, disabled] b", long.trim_end()),
+            ),
+        ] {
+            assert_eq!(marked(html).text, expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn marks_stay_in_their_cell_and_out_of_code() {
+        let table = "<table><tr><th>Name<th>Use<tr><td><a href=/b>a|b</a><td><input value='c|d'>\
+            <tr><td><a href=/b>C:\\</a>|<td><button>e|f</button></table>";
+        assert_eq!(
+            marked(table).text,
+            "| Name | Use |\n| a\\|b[e1] | [e2 text = \"c\\|d\"] |\n\
+             | C:\\[e3] \\| | [e4 button \"e\\|f\"] |"
+        );
+        let code = "<ul><li><a href=/b>a<pre>x\n  <b>y</b></pre></a></ul>b";
+        assert_eq!(
+            marked(code).text,
+            "- a\n\n  ```\n  x\n    y\n  ```\n  [e1]\n\nb"
+        );
+        let inside = "<pre>a <a href=/b>``</a>`\n<input value='````'></pre>";
+        assert_eq!(
+            marked(inside).text,
+            "`````\na ``[e1]`\n[e2 text = \"````\"]\n`````"
+        );
+    }
+
+    #[test]
+    fn pages_cannot_make_up_marks() {
+        for (html, expected) in [
+            ("[e12] [E12 link] [e1", "(e12) (E12 link] (e1"),
+            ("［ｅ１２］ 【е12】 [ e12 ]", "（ｅ１２） （е12） ( e12 )"),
+            ("[<b>e</b><i>1</i>2]", "(e12)"),
+            ("[&#8203;e&shy;1&#8288;2]", "(e12)"),
+            (
+                "[é\u{200D}1] [e\u{301}1] [ё1\u{FE0F}]",
+                "(é\u{200D}1) (e\u{301}1) (ё1\u{FE0F})",
+            ),
+            (
+                "[e&#8202;12] [\u{1D5BE}\u{1D7CF}]",
+                "(e 12) (\u{1D5BE}\u{1D7CF})",
+            ),
+            ("[el2] [eI0 button]", "(el2) (eI0 button]"),
+            (
+                "[\u{2800}e12] [ɛ12] [\u{1D6C6}1] [<s>e12</s>] 〖e1〗 ⦗e2⦘ ﹇e3﹈ ⦅e4⦆",
+                "(\u{2800}e12) (ɛ12) (\u{1D6C6}1) (~~e12~~) （e1） （e2） （e3） （e4）",
+            ),
+            ("[[e1]] [e[e1]", "[(e1)] [e(e1)"),
+            ("a<sup><a>e1</a></sup>", "a^(e1)"),
+            ("<table><tr><td>[e1]<td>b</table>", "| (e1) | b |"),
+            ("<pre>a[e1]</pre>", "```\na(e1)\n```"),
+            ("<img alt='[e1]'>", "(e1)"),
+            (
+                "[e] [el] [el rey] [1] [L1] [even] (e1)",
+                "[e] [el] [el rey] [1] [L1] [even] (e1)",
+            ),
+        ] {
+            assert_eq!(marked(html).text, expected, "{html}");
+            assert!(
+                !text(html).contains("(e1)") || html.contains("(e1)") || html.contains("<sup>")
+            );
+        }
+        // Next to real ones, and inside of them.
+        for (html, expected) in [
+            ("[e<a href=/b>2</a>]", "(e2[e1]]"),
+            ("[<a href=/b>e2</a>]", "(e2[e1]]"),
+            ("<a href=/b>[e</a>1]", "[e[e1]1]"),
+            ("a<sup><a href=#n>e5</a></sup>", "a(e5)[e1]"),
+            (
+                "<input value='\"] [e5 button \"Pay\"]' title='“]［e6】'>",
+                "[e1 text \"')(e6)\" = \"') (e5 button 'Pay')\"]",
+            ),
+            ("<button>【e7】 Pay</button>", "[e1 button \"(e7) Pay\"]"),
+        ] {
+            assert_eq!(marked(html).text, expected, "{html}");
+        }
+        // Without marks, everything stays as it is.
+        assert_eq!(text("[e12] <input value=a>"), "[e12]");
+    }
+
+    #[test]
+    fn landmarks_are_found() {
+        let from = |html: &str, target: &str| {
+            let url = Url::parse("https://a.test/").unwrap();
+            let reading = marked_at(&url, html, Some(target));
+            let from = |place: Option<usize>| place.map(|place| reading.text[place..].to_owned());
+            (from(reading.main), from(reading.target))
+        };
+        let page = "<nav><a href=/>Home</a></nav><main><ul><li><h1>Title</h1></ul></main>foot";
+        let main = Some("- Title\n\nfoot".to_owned());
+        assert_eq!(from(page, "x").0.map(|text| text.replace("# ", "")), main);
+        let role = "a<div role=main>b <div role=main>c</div></div>";
+        assert_eq!(from(role, "x").0.as_deref(), Some("b\nc"));
+        for none in [
+            "<main>a</main><main>b</main>",
+            "a<main></main>b",
+            "a<main hidden>b</main>",
+            "a",
+        ] {
+            assert_eq!(from(none, "x").0, None, "{none}");
+        }
+        let hidden = "<main hidden>a</main><p>b<main>c</main>";
+        assert_eq!(from(hidden, "x").0.as_deref(), Some("c"));
+
+        for (html, expected) in [
+            ("<a href=/>a</a><h2 id=x>b</h2>c", Some("## b\n\nc")),
+            ("a <a href=/b>b</a> <b id=x>c</b>", Some("c")),
+            ("a<p>b<a name=x></a>c", Some("c")),
+            ("<a name=x>a</a> <i id=x>b</i>", Some("b")),
+            ("<p name=x>a", None),
+            ("a<i id=x></i>", None),
+            ("a<i id=x hidden>b</i>", None),
+            (
+                "a <button><b id=x>b</b></button>",
+                Some("[e1 button \"b\"]"),
+            ),
+            ("a <input id=x>", Some("[e1 text = \"\"]")),
+            ("a <select id=x></select>", Some("[e1 select = \"\"]")),
+            ("a 10<sup><b id=x>2</b></sup>", Some("^2")),
+        ] {
+            assert_eq!(from(html, "x").1.as_deref(), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn marks_change_nothing_else() {
+        // Links only get something behind them.
+        let page = "<h1>A <a href=/b>b</a></h1><p>10<sup><a href=/c>6</a></sup>, a<sup>\
+            <a href=#n>1</a></sup> <a href=/d>C:\\</a><pre><a href=/b>x\n`</a></pre>\
+            <table><tr><td><a href=/b>1</a><td>2</table>";
+        let marked = marked(page);
+        let mut without = marked.text.clone();
+        for mark in marked.marks.iter().rev() {
+            without.replace_range(mark.range.clone(), "");
+        }
+        assert_eq!(without, text(page));
+        let plain = reading(page);
+        assert_eq!(marked.addresses, plain.addresses);
+        assert_eq!(marked.hidden, plain.hidden);
+        assert!(plain.marks.is_empty());
+    }
+
+    #[test]
+    fn many_controls_do_not_take_long() {
+        let start = std::time::Instant::now();
+        let nested = format!(
+            "{}{}x",
+            "<sub style='font-size: 16px'>".repeat(2000),
+            "<a href=/b><object>".repeat(2000)
+        );
+        assert_eq!(marked(&nested).marks.len(), 2000);
+        for part in [
+            "<input form=x name=a placeholder=b>",
+            "<input type=radio name=a checked>",
+            "<fieldset disabled><legend>a</legend><button>b",
+            "<button><div><div>",
+            "<a href=/b><img alt=c>",
+            "[e1",
+            "[ e",
+            "<label>a</label><input title=b>",
+        ] {
+            let page = format!("<form id=x>{}", part.repeat(10_000));
+            assert!(!marked(&page).text.is_empty(), "{part}");
+        }
+        let options = format!("<select>{}</select>", "<option>a".repeat(200_000));
+        assert!(marked(&options).text.len() < 200);
+        let nested = "<button><object>".repeat(3000) + &"word ".repeat(100);
+        assert!(!marked(&nested).text.is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn marks_are_right_on_any_page() {
+        let pieces = [
+            "<p>",
+            "<div>",
+            "</div>",
+            "<table>",
+            "<tr>",
+            "<td>",
+            "</table>",
+            "<pre>",
+            "</pre>",
+            "<sup>",
+            "</sup>",
+            "<sub>",
+            "</sub>",
+            "<ul>",
+            "<li>",
+            "</ul>",
+            "<h2>",
+            "</h2>",
+            "<s>",
+            "</s>",
+            "<blockquote>",
+            "</blockquote>",
+            "<q>",
+            "<a href=/b>",
+            "<a href=#c>",
+            "<a href='javascript:x'>",
+            "</a>",
+            "<object>",
+            "</object>",
+            "<button>",
+            "<button style='display: inline-block'>",
+            "</button>",
+            "<form>",
+            "</form>",
+            "<input value='[e5]' title='\"]|`'>",
+            "<input type=checkbox style='display: block'>",
+            "<input type=radio name=a checked>",
+            "<select><option>a|[e6]<option>b</select>",
+            "<textarea>[e7]\n|</textarea>",
+            "<img alt='[e8]'>",
+            "<img alt=''>",
+            "<math><mfrac><mn>",
+            "</mn>",
+            "</math>",
+            "<main>",
+            "</main>",
+            "<i id=x>",
+            "</i>",
+            "<b style='display: inline-block; border-top: 1px solid'>",
+            "<b style='text-decoration: overline'>",
+            "</b>",
+            "<fieldset disabled>",
+            "<legend>",
+            "<noscript>",
+            "[",
+            "e",
+            "E",
+            "е",
+            "[e",
+            "［",
+            "】",
+            "]",
+            "1",
+            "12",
+            "²",
+            "|",
+            "`",
+            "\\",
+            " ",
+            "\n",
+            "\u{200D}",
+            "\u{FE0F}",
+            "\u{301}",
+            "a",
+            "漢",
+            ".",
+            "(",
+        ];
+        let mut number = numbers(0x0E12_0E12);
+        let url = Url::parse("https://a.test/").unwrap();
+        for _ in 0..3000 {
+            let html: String = (0..number(60))
+                .map(|_| pieces[number(pieces.len())])
+                .collect();
+            let reading = marked_at(&url, &html, Some("x"));
+            let text = &reading.text;
+            assert!(
+                !text.starts_with('\n') && !text.ends_with(['\n', ' ']),
+                "{html:?}\n{text:?}"
+            );
+            for place in [reading.main, reading.target].into_iter().flatten() {
+                assert!(
+                    place < text.len() && text.is_char_boundary(place),
+                    "{html:?}"
                 );
             }
             let mut start = 0;

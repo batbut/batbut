@@ -6,7 +6,7 @@
 //! node and only a few dozen styles.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use cosmic_text::Color;
@@ -58,6 +58,8 @@ pub struct Style {
     pub raise: f32,
     /// Where an image goes in the line it is in.
     pub image_align: ImageAlign,
+    /// Whether it is only an empty place. What is inside can still be visible.
+    pub is_hidden: bool,
     pub white_space: WhiteSpace,
     pub list_style: ListStyle,
     /// `None` is `auto`. In the order of [`Side::ALL`], like everything per side.
@@ -122,6 +124,7 @@ impl Style {
         },
         raise: 0.0,
         image_align: ImageAlign::Baseline,
+        is_hidden: false,
         white_space: WhiteSpace::Normal,
         list_style: ListStyle::Disc,
         margin: [Some(Length::Px(0.0)); 4],
@@ -147,6 +150,14 @@ impl Style {
         self.border[side as usize].color.unwrap_or(self.color)
     }
 
+    /// The width and color of a border that has no style, so that it is none. `None` if it
+    /// has one, or if its width was not set or went back to what it is at first.
+    pub fn border_without_style(&self, side: Side) -> Option<(f32, Option<Color>)> {
+        let border = &self.border[side as usize];
+        let is_set = border.width != Self::INITIAL.border[side as usize].width;
+        (!border.visible && is_set).then_some((border.width, border.color))
+    }
+
     /// The distance between lines of text in this style.
     pub fn line_height(&self) -> f32 {
         match self.line_height {
@@ -167,6 +178,7 @@ impl Style {
             italic: parent.italic,
             line_height: parent.line_height,
             text_align: parent.text_align,
+            is_hidden: parent.is_hidden,
             white_space: parent.white_space,
             list_style: parent.list_style,
             ..Self::INITIAL
@@ -195,6 +207,7 @@ impl Style {
                 self.raise = from.raise;
                 self.image_align = from.image_align;
             }
+            Property::Visibility => self.is_hidden = from.is_hidden,
             Property::WhiteSpace => self.white_space = from.white_space,
             Property::ListStyle => self.list_style = from.list_style,
             Property::Margin(side) => {
@@ -227,6 +240,8 @@ pub struct Styles {
     /// For every node, its place in `styles`.
     ids: Vec<u32>,
     styles: Vec<Style>,
+    /// Hidden elements that have something visible in them.
+    with_visible: HashSet<NodeId>,
 }
 
 impl Styles {
@@ -235,26 +250,66 @@ impl Styles {
     pub fn new(dom: &Dom, sheets: &HashMap<NodeId, String>, fonts: &Fonts) -> Self {
         let mut cascade = Cascade::new(dom, sheets, fonts);
         let mut ids = vec![0; dom.len()];
+        let mut with_visible = HashSet::new();
         let mut next = Some(Dom::DOCUMENT);
         while let Some(node) = next {
             let mut visible = true;
             if let NodeData::Element(element) = &dom.node(node).data {
                 let parent = dom.node(node).parent.expect("elements have a parent");
-                let id = cascade.style(node, element, ids[parent.index()]);
+                let mut id = cascade.style(node, element, ids[parent.index()]);
+                // Some pages hide everything until their script runs, and show it then.
+                let is_page = dom
+                    .node(parent)
+                    .parent
+                    .is_none_or(|node| node == Dom::DOCUMENT);
+                if is_page && cascade.styles[id as usize].is_hidden {
+                    let style = cascade.styles[id as usize].clone();
+                    id = cascade.styles.len() as u32;
+                    cascade.styles.push(Style {
+                        is_hidden: false,
+                        ..style
+                    });
+                }
                 ids[node.index()] = id;
                 visible = cascade.styles[id as usize].display != Display::None;
+                if visible && !cascade.styles[id as usize].is_hidden {
+                    let is_hidden =
+                        |&node: &NodeId| cascade.styles[ids[node.index()] as usize].is_hidden;
+                    let mut above = Some(parent).filter(is_hidden);
+                    // For those that are known already, everything above them is, too.
+                    while let Some(node) = above.filter(|&node| with_visible.insert(node)) {
+                        above = dom.node(node).parent.filter(is_hidden);
+                    }
+                }
             }
             next = dom.next(node, visible);
         }
         Self {
             ids,
             styles: cascade.styles,
+            with_visible,
         }
     }
 
     /// The style of an element. Not meaningful inside `display: none`.
     pub fn get(&self, node: NodeId) -> &Style {
         &self.styles[self.ids[node.index()] as usize]
+    }
+
+    /// Whether `node` and everything in it has `visibility: hidden`.
+    pub fn is_invisible(&self, node: NodeId) -> bool {
+        self.get(node).is_hidden && !self.with_visible.contains(&node)
+    }
+
+    /// Whether an element hides what is in it, apart from what is visible again.
+    pub fn is_hidden_by_itself(&self, node: NodeId) -> bool {
+        self.get(node).display == Display::None || self.is_invisible(node)
+    }
+
+    /// Whether `node` is not there for a person, and takes up no room either.
+    pub fn is_missing(&self, node: NodeId) -> bool {
+        let style = self.get(node);
+        style.display == Display::None || (style.is_absolute && self.is_invisible(node))
     }
 
     /// How many different styles the document uses.
@@ -554,6 +609,7 @@ fn compute(
                     _ => 0.0,
                 };
             }
+            &Declaration::Hidden(is_hidden) => style.is_hidden = is_hidden,
             &Declaration::WhiteSpace(white_space) => style.white_space = white_space,
             &Declaration::ListStyle(list_style) => style.list_style = list_style,
             &Declaration::Margin(side, margin) => {

@@ -7,19 +7,20 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use encoding_rs::Encoding;
+use encoding_rs::{Encoding, UTF_8};
 use html5ever::{LocalName, local_name, ns};
 use url::Url;
 
 use crate::decode::{self, Decoded};
 use crate::dom::{Dom, Element, NodeData, NodeId};
 use crate::fonts::Fonts;
+use crate::forms::{self, Control, Edit, Sent};
 use crate::html;
 use crate::images::{self, Image, Images, Sizing};
 use crate::layout::{Content, ImageBox, Layout};
 use crate::loader::{Event, Job, Loader};
-use crate::net::{Error, Origin, Response};
-use crate::read::{self, Reading};
+use crate::net::{self, Ask, Error, Origin, Response};
+use crate::read::{self, Marks, Reading};
 use crate::style::{self, Styles};
 use crate::text;
 
@@ -58,8 +59,17 @@ pub struct Page {
     /// Why there is no document, or nothing that can be shown.
     failure: Option<String>,
     form: Form,
+    /// What its forms are sent in.
+    encoding: &'static Encoding,
+    /// Whether it is what a server said to a form, so that asking again means sending
+    /// the form again.
+    is_answer: bool,
     /// Whether this is for reading rather than for looking at.
     for_reading: bool,
+    /// What to change in the document once it is there.
+    left: Left,
+    /// See [`Self::fingerprint`].
+    fingerprint: u64,
     /// What addresses on the page are relative to.
     base: Url,
     dom: Dom,
@@ -80,6 +90,18 @@ pub struct Page {
     /// What each image was last loaded for. Without this, a server that sends
     /// another image each time could keep us loading.
     loaded_for: HashMap<NodeId, [Option<u32>; 6]>,
+}
+
+/// How a page was left, to go on with it later.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Left {
+    /// Whether it is from a server on this computer or its network. Others must not get
+    /// there only because somebody comes back to them.
+    pub is_local: bool,
+    /// Without this one, it is another page, and the edits are not for it.
+    pub fingerprint: u64,
+    /// What was filled in, by number of the control.
+    pub edits: Vec<(usize, Edit)>,
 }
 
 /// What kind of file the document was made from.
@@ -113,14 +135,15 @@ impl Page {
     /// Starts loading a page. It is empty until the events from `loader` have
     /// gone through [`Self::handle`].
     pub fn open(url: Url, loader: Loader) -> Self {
-        Self::open_from(url, None, loader)
+        Self::open_from(url, Ask::Get, None, loader)
     }
 
     /// Opens what another page leads to. That page cannot lead to where it could
     /// not get files from either.
-    fn open_from(url: Url, page: Option<Origin>, loader: Loader) -> Self {
+    fn open_from(url: Url, ask: Ask, page: Option<Origin>, loader: Loader) -> Self {
         loader.load(Job::Document {
             url: url.clone(),
+            ask,
             page,
         });
         Self {
@@ -131,7 +154,11 @@ impl Page {
             status: None,
             failure: None,
             form: Form::Html,
+            encoding: UTF_8,
+            is_answer: false,
             for_reading: false,
+            left: Left::default(),
+            fingerprint: 0,
             dom: Dom::default(),
             styles: None,
             images: Images::default(),
@@ -153,12 +180,126 @@ impl Page {
         }
     }
 
-    /// Opens the page that this one leads to, see [`Self::refresh`].
-    pub fn follow(&self, url: Url, loader: Loader) -> Self {
+    /// Opens the page that this one leads to: see [`Self::refresh`], [`Self::link`]
+    /// and [`Self::submit`].
+    pub fn follow(&self, url: Url, ask: Ask, loader: Loader) -> Self {
         Self {
             for_reading: self.for_reading,
-            ..Self::open_from(url, self.origin.clone(), loader)
+            ..Self::open_from(url, ask, self.origin.clone(), loader)
         }
+    }
+
+    /// Opens a page again as it was left, for reading.
+    pub fn resume(url: Url, ask: Ask, left: Left, loader: Loader) -> Self {
+        // Nobody else can change what the address of a file leads to.
+        let page = (url.scheme() != "file").then(|| Origin {
+            url: url.clone(),
+            is_local: left.is_local,
+        });
+        Self {
+            for_reading: true,
+            left,
+            ..Self::open_from(url, ask, page, loader)
+        }
+    }
+
+    /// What a person could use on the page. The place in this list is the number that
+    /// [`Self::resume`] goes by.
+    pub fn controls(&self) -> Vec<NodeId> {
+        forms::controls(&self.dom)
+    }
+
+    pub fn control(&self, node: NodeId) -> Option<Control> {
+        forms::control(&self.dom, node)
+    }
+
+    /// Everything in the form that `node` belongs to.
+    pub fn form_controls(&self, node: NodeId) -> Vec<NodeId> {
+        forms::form_controls(&self.dom, node)
+    }
+
+    /// Changes what is in a form. What the page looks like is only known after
+    /// [`Self::resume`].
+    pub fn edit(&mut self, node: NodeId, edit: &Edit) -> Result<(), String> {
+        forms::edit(&mut self.dom, node, edit)
+    }
+
+    /// Whether a checkbox or radio button is on.
+    pub fn is_on(&self, node: NodeId) -> bool {
+        matches!(&self.dom.node(node).data, NodeData::Element(element)
+            if element.attribute(&local_name!("checked")).is_some())
+    }
+
+    /// The number of the option that `wanted` means, out of those that can be seen.
+    pub fn option(&self, select: NodeId, wanted: &str) -> Result<usize, String> {
+        let visible = self.styles.as_ref();
+        let visible = visible.map(|styles| read::visible_inside(&self.dom, styles, select));
+        let is_visible = |node| visible.as_ref().is_none_or(|nodes| nodes.contains(&node));
+        forms::option(&self.dom, select, wanted, is_visible)
+    }
+
+    /// Whether several options of a list can be chosen, and this is one of them.
+    pub fn is_one_of_many(&self, select: NodeId, place: usize) -> bool {
+        forms::is_one_of_many(&self.dom, select, place)
+    }
+
+    /// What is printed for an option.
+    pub fn option_name(&self, select: NodeId, place: usize) -> String {
+        forms::option_name(&self.dom, select, place)
+    }
+
+    /// What a button sends, or a field in which somebody presses Enter.
+    pub fn submit(&self, node: NodeId) -> Result<Sent, String> {
+        let is_unseen = |node| {
+            let styles = self.styles.as_ref();
+            styles.is_some_and(|styles| styles.is_hidden_by_itself(node))
+        };
+        let Self { dom, url, base, .. } = self;
+        forms::submit(dom, node, url, base, self.encoding, &is_unseen)
+    }
+
+    /// Where a link leads.
+    pub fn link(&self, node: NodeId) -> Result<Url, String> {
+        let NodeData::Element(element) = &self.dom.node(node).data else {
+            return Err("this is not a link".into());
+        };
+        let address = element.attribute(&local_name!("href")).unwrap_or_default();
+        // This is also how the address was found that is printed for it.
+        let url = text::join(&self.base, address, self.encoding);
+        let url = url.map_err(|_| "this link leads to an address that makes no sense")?;
+        let is_page = matches!(url.scheme(), "http" | "https")
+            || (url.scheme() == "file" && self.url.scheme() == "file");
+        match url.scheme() {
+            _ if url.as_str().len() > read::MAX_ADDRESS => {
+                Err("this link leads to an address that is too long".into())
+            }
+            _ if is_page => Ok(url),
+            "javascript" => Err("this link needs JavaScript, which batbut does not run".into()),
+            scheme => Err(format!(
+                "this link is not for a page: it starts with {}:",
+                text::visible(scheme)
+            )),
+        }
+    }
+
+    /// Whether the page is from a server on this computer or its network.
+    pub fn is_local(&self) -> bool {
+        self.origin.as_ref().is_some_and(|origin| origin.is_local)
+    }
+
+    /// Whether the page is the answer to a form that was sent.
+    pub fn is_answer(&self) -> bool {
+        self.is_answer
+    }
+
+    /// Whether the end is missing, because the page is too large or complicated.
+    pub fn is_cut(&self) -> bool {
+        self.dom.is_cut
+    }
+
+    /// Tells this document from others, but not what is typed into it.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
     }
 
     /// Where the page leads without a click, if that is soon and another page. Only
@@ -176,7 +317,7 @@ impl Page {
             is_refresh.then_some((node, content))
         })?;
         let (delay, address) = refresh_target(content)?;
-        let mut url = self.base.join(address).ok()?;
+        let mut url = text::join(&self.base, address, self.encoding).ok()?;
         url.set_fragment(None);
         // The same happens to all addresses that are opened. So what batbut says is
         // about the one that it tried.
@@ -197,7 +338,9 @@ impl Page {
                 if parent.name.local == local_name!("noscript"))
         });
         let is_small = self.dom.len() <= MAX_REFRESH_NODES;
-        (is_page && is_short && is_small && url != self.url).then_some(Refresh {
+        let mut own = self.url.clone();
+        own.set_fragment(None);
+        (is_page && is_short && is_small && url != own).then_some(Refresh {
             url,
             is_immediate: delay < 1.0,
             is_without_script,
@@ -209,14 +352,17 @@ impl Page {
         self.lost_sheets
     }
 
-    /// The page as text. `None` as long as there is nothing to show.
-    pub fn read(&self) -> Option<Reading> {
+    /// The page as text, with `marks` for what can be used. `None` as long as there is
+    /// nothing to show.
+    pub fn read(&self, marks: Option<&Marks>) -> Option<Reading> {
         Some(read::read(&read::Source {
             dom: &self.dom,
             styles: self.styles.as_ref()?,
             url: &self.url,
             base: &self.base,
+            encoding: self.encoding,
             form: self.form,
+            marks,
         }))
     }
 
@@ -315,14 +461,21 @@ impl Page {
         let parsed = match result {
             Ok(response) => {
                 let fragment = response.url.fragment().or(self.url.fragment());
-                target = fragment.map(decoded);
+                let fragment = fragment.map(str::to_owned);
+                target = fragment.as_deref().map(decoded);
                 self.url = response.url.clone();
+                self.url.set_fragment(fragment.as_deref());
                 let is_web = matches!(self.url.scheme(), "http" | "https");
                 self.status = is_web.then_some(response.status);
+                if self.for_reading {
+                    self.encoding = text::encoding(&response);
+                }
+                self.is_answer = response.is_answer;
                 self.origin = Some(Origin {
                     url: response.url.clone(),
                     is_local: response.is_local,
                 });
+                self.fingerprint = net::fingerprint(&response.body);
                 parse(&response)
             }
             Err(error) => Err(error.to_string()),
@@ -335,6 +488,15 @@ impl Page {
         self.dom.target = target.filter(|target| !target.is_empty());
         if self.for_reading {
             self.dom.open_details();
+        }
+        let edits = std::mem::take(&mut self.left.edits);
+        if !edits.is_empty() && self.fingerprint == self.left.fingerprint {
+            let controls = self.controls();
+            for (number, edit) in edits {
+                if let Some(&node) = controls.get(number) {
+                    let _ = forms::edit(&mut self.dom, node, &edit);
+                }
+            }
         }
         let base = self.dom.page_nodes().find_map(|node| {
             let NodeData::Element(element) = &self.dom.node(node).data else {
@@ -357,7 +519,9 @@ impl Page {
                 && let Some(address) = stylesheet(element)
             {
                 let is_wanted = self.missing_sheets < MAX_STYLESHEETS;
-                let Some(Ok(url)) = is_wanted.then(|| self.base.join(address)) else {
+                let Some(Ok(url)) =
+                    is_wanted.then(|| text::join(&self.base, address, self.encoding))
+                else {
                     self.lost_sheets += 1;
                     continue;
                 };
@@ -401,18 +565,40 @@ impl Page {
     /// Loads the images in and near the part of `layout` that is visible, and
     /// forgets what those far away look like.
     pub fn update_images(&mut self, layout: &Layout, top: f32, height: f32) {
-        let distance = |image: &ImageBox| {
-            let above = top - (image.top + image.height);
-            let below = image.top - (top + height);
-            above.max(below).max(0.0) / height
-        };
-        // What is visible comes first, in case there is too much.
-        let mut images: Vec<(f32, &ImageBox)> = layout
+        let images = layout
             .images
             .iter()
-            .map(|image| (distance(image), image))
+            .map(|image| (distance(image, top, height), image))
             .filter(|(distance, _)| *distance <= KEEP_DISTANCE)
             .collect();
+        self.choose_images(layout, images);
+    }
+
+    /// The same for a picture of that part, which needs nothing that is not in it. But
+    /// how far down it is depends on the images above it, as long as nobody knows their
+    /// size. Returns whether anything is still missing.
+    pub fn load_for_picture(&mut self, layout: &Layout, top: f32, height: f32) -> bool {
+        let is_needed = |image: &ImageBox| {
+            let has_size = !image.sizing.needs_image() || self.images.size(image.node).is_some();
+            distance(image, top, height) == 0.0 || (image.top < top && !has_size)
+        };
+        let images = layout.images.iter().filter(|image| is_needed(image));
+        // Those above it only have to be a little further away than the others.
+        let images = images
+            .map(|image| (distance(image, top, height).min(LOAD_DISTANCE), image))
+            .collect();
+        self.choose_images(layout, images)
+    }
+
+    /// Whether any image is on its way.
+    pub fn is_loading_images(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Keeps only these images of `layout`, each with its distance from what is visible,
+    /// and loads those that are near. Returns whether there are any to wait for.
+    fn choose_images(&mut self, layout: &Layout, mut images: Vec<(f32, &ImageBox)>) -> bool {
+        // What is visible comes first, in case there is too much.
         images.sort_by(|(a, _), (b, _)| a.total_cmp(b));
 
         self.new_pixels = 0;
@@ -441,7 +627,9 @@ impl Page {
         for node in self.loader.drop_images(|node| kept.contains(node)) {
             self.pending.remove(&node);
         }
+        let is_waiting = !missing.is_empty();
         self.load_images(missing);
+        is_waiting
     }
 
     /// Releases all bitmaps. [`Self::update_images`] gets them back.
@@ -478,7 +666,7 @@ impl Page {
             }
             self.loaded_for.insert(image.node, image.sizing.bits());
             let address = images::source(&self.dom, image.node).unwrap_or_default();
-            let Ok(url) = self.base.join(address) else {
+            let Ok(url) = text::join(&self.base, address, self.encoding) else {
                 self.loader
                     .deliver(Event::Image(vec![image.node], None, None));
                 continue;
@@ -502,6 +690,13 @@ impl Page {
             });
         }
     }
+}
+
+/// How far an image is outside of what is visible, in heights of that.
+fn distance(image: &ImageBox, top: f32, height: f32) -> f32 {
+    let above = top - (image.top + image.height);
+    let below = image.top - (top + height);
+    above.max(below).max(0.0) / height
 }
 
 /// Turns any kind of file into a document, or says why that is not possible.
@@ -738,7 +933,7 @@ mod tests {
         assert_eq!(page.stop_waiting(&fonts), Change::Content);
         assert_eq!(page.failure(), None);
         assert_eq!(page.lost_stylesheets(), 2);
-        assert_eq!(page.read().unwrap().text, "x");
+        assert_eq!(page.read(None).unwrap().text, "x");
     }
 
     #[test]
@@ -840,6 +1035,7 @@ mod tests {
                 url: Url::parse("https://a.test/").unwrap(),
                 status: 200,
                 is_local: false,
+                is_answer: false,
                 content_type: "text/html".into(),
                 charset: None,
                 body,

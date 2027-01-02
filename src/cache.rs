@@ -1,5 +1,9 @@
 //! Keeps downloaded files on disk, following the rules of RFC 9111.
 //!
+//! There is one for everything that is read, and each tab has its own. That one is more
+//! like the memory of a browser: it keeps everything, so that the next command sees the
+//! same page.
+//!
 //! Every file starts with a few lines about the response it came from, so there
 //! is no index that could get lost or grow large in memory.
 
@@ -18,13 +22,17 @@ const MAX_GUESSED_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Part of the limit that stays when files are removed to make room.
 const KEPT_PART: f64 = 0.8;
 
-const SIGNATURE: &str = "batbut cache 2";
+const SIGNATURE: &str = "batbut cache 3";
 /// What disks are divided into, so that even the smallest file takes this much.
 const BLOCK: u64 = 4096;
 /// Limit for the address and the headers of one response.
 const MAX_START: usize = 8 << 10;
+/// The same for a tab. That is more than a server can send, or an address have.
+const MAX_TAB_START: usize = 128 << 10;
+/// At the end of the names of files that are removed last in a tab.
+const PAGE: &str = ".page";
 /// Everything that is needed to use the response again.
-const KEPT_HEADERS: [&str; 8] = [
+const KEPT_HEADERS: [&str; 9] = [
     "age",
     "cache-control",
     "content-type",
@@ -32,12 +40,15 @@ const KEPT_HEADERS: [&str; 8] = [
     "etag",
     "expires",
     "last-modified",
+    "location",
     "vary",
 ];
 
 pub struct Cache {
     folder: PathBuf,
     limit: u64,
+    /// Whether it is for one tab, and keeps everything.
+    is_tab: bool,
     /// Size of all files together, once it has been looked up.
     size: Mutex<Option<u64>>,
 }
@@ -48,6 +59,7 @@ pub struct Headers(Vec<(String, String)>);
 
 /// A response found in the cache.
 pub struct Entry {
+    pub status: u16,
     /// Whether it came from this computer or its network.
     pub is_local: bool,
     pub headers: Headers,
@@ -80,11 +92,24 @@ impl Cache {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&folder)?;
+        // It may be from a version that did not do this. If it cannot be changed, the
+        // files are still private.
+        #[cfg(unix)]
+        let _ = fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700));
         Ok(Self {
             folder,
             limit,
+            is_tab: false,
             size: Mutex::new(None),
         })
+    }
+
+    /// Keeps everything from now on, also what the rules do not allow others to keep.
+    pub(crate) fn for_tab(self) -> Self {
+        Self {
+            is_tab: true,
+            ..self
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<Entry> {
@@ -106,6 +131,7 @@ impl Cache {
         if line()? != SIGNATURE || line()? != key {
             return None;
         }
+        let status = line()?.parse().ok()?;
         let is_local = line()?.parse().ok()?;
         let stored = UNIX_EPOCH.checked_add(Duration::from_secs(line()?.parse().ok()?))?;
         let length = line()?.parse().ok()?;
@@ -120,6 +146,7 @@ impl Cache {
         }
         // A file that was cut off is as good as none.
         (total - read == length).then_some(Entry {
+            status,
             is_local,
             headers: Headers(headers),
             stored,
@@ -130,19 +157,41 @@ impl Cache {
 
     /// Keeps a response if that is allowed and useful. Problems with the disk
     /// only mean that it has to be downloaded again.
-    pub fn put(&self, key: &str, is_local: bool, headers: &Headers, body: &[u8]) {
-        if !headers.can_be_stored() {
+    pub fn put(&self, key: &str, status: u16, is_local: bool, headers: &Headers, body: &[u8]) {
+        if !(self.is_tab || headers.can_be_stored()) {
             return;
         }
         let now = seconds(SystemTime::now());
         let length = body.len();
-        let mut start = format!("{SIGNATURE}\n{key}\n{is_local}\n{now}\n{length}\n");
+        let mut start = format!("{SIGNATURE}\n{key}\n{status}\n{is_local}\n{now}\n{length}\n");
         for (name, value) in &headers.0 {
             start.push_str(&format!("{name}: {value}\n"));
         }
         start.push('\n');
-        if start.len() <= MAX_START && self.write(key, start.as_bytes(), body).is_ok() {
+        let most = if self.is_tab {
+            MAX_TAB_START
+        } else {
+            MAX_START
+        };
+        if start.len() <= most && self.write(key, start.as_bytes(), body).is_ok() {
             let _ = self.make_room((start.len() + length) as u64);
+        }
+    }
+
+    /// Makes sure that the server is asked before a response is used again, because
+    /// something was sent there that may have changed it.
+    pub fn expire(&self, key: &str) {
+        let Some(entry) = self.get(key) else {
+            return;
+        };
+        let (status, is_local) = (entry.status, entry.is_local);
+        let mut headers = entry.headers.clone();
+        headers.update(Headers(vec![("cache-control".into(), "no-cache".into())]));
+        let body = entry.read();
+        // If it cannot be kept like this, it must not stay as it was either.
+        let _ = fs::remove_file(self.path(key));
+        if let Ok(body) = body {
+            self.put(key, status, is_local, &headers, &body);
         }
     }
 
@@ -154,7 +203,11 @@ impl Cache {
         let name = format!("{}-{number}.tmp", std::process::id());
         let temporary = self.folder.join(name);
 
-        let written = File::create(&temporary).and_then(|mut file| {
+        let mut options = File::options();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options.open(&temporary).and_then(|mut file| {
             file.write_all(start)?;
             file.write_all(body)
         });
@@ -181,14 +234,18 @@ impl Cache {
             let metadata = file.metadata()?;
             if metadata.is_file() {
                 let length = metadata.len().next_multiple_of(BLOCK);
-                files.push((metadata.modified()?, length, file.path()));
+                let path = file.path();
+                // Without its page, a tab would have to ask for it again, and what is
+                // used next may not be what was read. Images are only missing.
+                let is_page = path.to_string_lossy().ends_with(PAGE);
+                files.push((is_page, metadata.modified()?, length, path));
             }
         }
-        let mut total: u64 = files.iter().map(|(_, length, _)| length).sum();
+        let mut total: u64 = files.iter().map(|(_, _, length, _)| length).sum();
         if total > self.limit {
             files.sort();
             let wanted = (self.limit as f64 * KEPT_PART) as u64;
-            for (_, length, path) in files {
+            for (_, _, length, path) in files {
                 if total <= wanted {
                     break;
                 }
@@ -204,7 +261,13 @@ impl Cache {
     fn path(&self, key: &str) -> PathBuf {
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
-        self.folder.join(format!("{:016x}", hasher.finish()))
+        // The key starts with the kind of the file, or says that a form was answered.
+        let is_page = self.is_tab
+            && ["Document ", "Answer "]
+                .iter()
+                .any(|kind| key.starts_with(kind));
+        let end = if is_page { PAGE } else { "" };
+        self.folder.join(format!("{:016x}{end}", hasher.finish()))
     }
 
     pub fn folder(&self) -> &Path {
@@ -216,6 +279,12 @@ impl Entry {
     /// Whether the response can be used without asking the server.
     pub fn is_fresh(&self) -> bool {
         self.headers.is_fresh(self.stored, SystemTime::now())
+    }
+
+    /// Whether it can be used at all for a new visit, if only after asking the server
+    /// whether it is still right. A tab has more than that, for the same visit.
+    pub fn is_for_later(&self) -> bool {
+        self.status == 200 && self.headers.is_for_later()
     }
 
     pub fn read(mut self) -> io::Result<Vec<u8>> {
@@ -263,12 +332,20 @@ impl Headers {
 
     /// Requests only differ in ways that are part of the key, so any `Vary` but
     /// `*` is fine.
-    fn can_be_stored(&self) -> bool {
+    fn is_for_later(&self) -> bool {
         let varies = self.get("vary").is_some_and(|vary| vary.contains('*'));
+        self.cache_control("no-store").is_none() && !varies
+    }
+
+    fn can_be_stored(&self) -> bool {
         let can_be_checked = self.get("etag").or(self.get("last-modified")).is_some();
-        self.cache_control("no-store").is_none()
-            && !varies
-            && (can_be_checked || self.lifetime() > Duration::ZERO)
+        self.is_for_later() && (can_be_checked || self.lifetime() > Duration::ZERO)
+    }
+
+    /// Whether the answer depends on the cookies, which change.
+    pub fn depends_on_cookies(&self) -> bool {
+        self.get("vary")
+            .is_some_and(|vary| vary.to_ascii_lowercase().contains("cookie"))
     }
 
     /// How long the server lets others keep the response without asking again.
@@ -415,7 +492,7 @@ pub(crate) mod tests {
         let cache = Cache::open(folder.0.clone(), 10_000).unwrap();
         let headers = headers(&[("etag", "\"a: b\""), ("cache-control", "max-age=60")]);
         assert!(cache.get("key").is_none());
-        cache.put("key", true, &headers, b"line\n\nbody");
+        cache.put("key", 200, true, &headers, b"line\n\nbody");
         let entry = cache.get("key").unwrap();
         assert!(entry.is_local);
         assert_eq!(entry.headers, headers);
@@ -438,14 +515,14 @@ pub(crate) mod tests {
         let cache = Cache::open(folder.0.clone(), 18_000).unwrap();
         let headers = headers(&[("etag", "x")]);
         for i in 0..4 {
-            cache.put(&i.to_string(), false, &headers, &[0; 1000]);
+            cache.put(&i.to_string(), 200, false, &headers, &[0; 1000]);
             let file = File::options().write(true).open(cache.path(&i.to_string()));
             let time = UNIX_EPOCH + Duration::from_secs(1000 * (i + 1));
             file.unwrap().set_modified(time).unwrap();
         }
         // Used just now, so it stays.
         assert!(cache.get("0").is_some());
-        cache.put("4", false, &headers, &[0; 1000]);
+        cache.put("4", 200, false, &headers, &[0; 1000]);
         let left: Vec<_> = (0..5)
             .filter(|i| cache.get(&i.to_string()).is_some())
             .collect();
@@ -462,7 +539,7 @@ pub(crate) mod tests {
             let cache = Cache::open(folder.0.clone(), 40_960).unwrap();
             for i in 0..50 {
                 let address = format!("{i}{}", "x".repeat(length));
-                cache.put(&address, false, &headers, b"x");
+                cache.put(&address, 200, false, &headers, b"x");
                 let count = fs::read_dir(&folder.0).unwrap().count();
                 assert!(count <= most, "{count} of {length}");
             }
@@ -474,9 +551,108 @@ pub(crate) mod tests {
         let folder = Folder::new("long");
         let cache = Cache::open(folder.0.clone(), 1 << 20).unwrap();
         let long = "x".repeat(30_000);
-        cache.put(&long, false, &headers(&[("etag", "x")]), b"x");
-        cache.put("key", false, &headers(&[("etag", &long)]), b"x");
+        cache.put(&long, 200, false, &headers(&[("etag", "x")]), b"x");
+        cache.put("key", 200, false, &headers(&[("etag", &long)]), b"x");
         assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_tab_keeps_everything() {
+        let folder = Folder::new("everything");
+        let others = Cache::open(folder.0.clone(), 1 << 20).unwrap();
+        let tab = Cache::open(folder.0.clone(), 1 << 20).unwrap().for_tab();
+        let secret = headers(&[("cache-control", "no-store"), ("last-modified", NOON)]);
+        let long = "x".repeat(30_000);
+        for (key, status, headers) in [
+            ("none", 200, Headers::default()),
+            ("secret", 200, secret),
+            ("missing", 404, headers(&[("etag", "x")])),
+            ("moved", 302, headers(&[("location", "/b: c")])),
+            ("any", 200, headers(&[("vary", "*"), ("etag", "x")])),
+            (&long, 200, headers(&[("etag", &long)])),
+        ] {
+            others.put(key, status, false, &headers, b"x");
+            let is_kept = others.get(key).is_some();
+            assert_eq!(is_kept, key == "missing", "{key:.9}");
+            tab.put(key, status, false, &headers, b"x");
+            let entry = tab.get(key).unwrap();
+            assert_eq!((entry.status, &entry.headers), (status, &headers));
+            // For a new visit, the server is asked as if it were not there.
+            assert_eq!(
+                entry.is_for_later(),
+                ["none", &long].contains(&key),
+                "{key:.9}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tab_loses_its_images_before_its_page() {
+        let folder = Folder::new("images");
+        let tab = Cache::open(folder.0.clone(), 50_000).unwrap().for_tab();
+        let none = Headers::default();
+        tab.put("Document a", 200, false, &none, &[0; 5000]);
+        tab.put("Answer a", 200, false, &none, &[0; 5000]);
+        for i in 0..50 {
+            tab.put(&format!("Image {i}"), 200, false, &none, &[0; 5000]);
+        }
+        assert!(tab.get("Document a").is_some());
+        assert!(tab.get("Answer a").is_some());
+        assert!(tab.get("Image 0").is_none());
+        let size = || {
+            let files = fs::read_dir(&folder.0).unwrap();
+            files
+                .map(|file| file.unwrap().metadata().unwrap().len())
+                .sum::<u64>()
+        };
+        assert!(size() <= 50_000);
+        for i in 0..50 {
+            tab.put(&format!("Document {i}"), 200, false, &none, &[0; 5000]);
+        }
+        assert!(tab.get("Document a").is_none());
+        assert!(size() <= 50_000);
+    }
+
+    #[test]
+    fn expired_responses_are_still_there() {
+        let folder = Folder::new("expired");
+        let cache = Cache::open(folder.0.clone(), 1 << 20).unwrap();
+        let headers = headers(&[("cache-control", "max-age=60"), ("etag", "x")]);
+        cache.put("key", 200, true, &headers, b"x");
+        assert!(cache.get("key").unwrap().is_fresh());
+        cache.expire("key");
+        cache.expire("other");
+        let entry = cache.get("key").unwrap();
+        assert!(!entry.is_fresh());
+        assert!(entry.is_local);
+        assert_eq!(entry.headers.get("etag"), Some("x"));
+        assert_eq!(entry.read().unwrap(), b"x");
+
+        // Without a way to ask whether it is still right, it is of no use.
+        let headers = self::headers(&[("cache-control", "max-age=60")]);
+        cache.put("key", 200, true, &headers, b"x");
+        cache.expire("key");
+        assert!(cache.get("key").is_none());
+        let tab = cache.for_tab();
+        tab.put("key", 200, true, &headers, b"x");
+        tab.expire("key");
+        assert!(!tab.get("key").unwrap().is_fresh());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_can_see_what_was_visited() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = Folder::new("private");
+        // As older versions left it.
+        fs::create_dir(&folder.0).unwrap();
+        fs::set_permissions(&folder.0, PermissionsExt::from_mode(0o755)).unwrap();
+        let cache = Cache::open(folder.0.clone(), 1 << 20).unwrap();
+        cache.put("key", 200, false, &headers(&[("etag", "x")]), b"x");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&folder.0), 0o700);
+        assert_eq!(mode(&cache.path("key")), 0o600);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Prints a page as text: `batbut --dump`.
+//! Prints a page as text: `batbut read`.
 //!
 //! What is on the page goes to one place, and what batbut has to say about it to
 //! another, so that a page cannot speak for batbut.
@@ -7,17 +7,17 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use unicode_width::UnicodeWidthChar;
 use url::Url;
 
 use crate::fonts::Fonts;
-use crate::loader::Loader;
-use crate::net::Client;
+use crate::loader::{Event, Loader};
+use crate::net::{Ask, Client};
 use crate::page::{Form, Page};
-use crate::read::Reading;
+use crate::read::{Marks, Reading};
 use crate::text;
 
 /// For a page with all its stylesheets. After this it is read without those that
@@ -63,12 +63,51 @@ pub fn dump(
     output: &mut impl Write,
     messages: &mut impl Write,
 ) -> Outcome {
-    // Nobody may be listening, and then there is nobody to tell either.
-    let mut say = |message: &str| {
-        let _ = writeln!(messages, "batbut: {}", text::visible(message));
+    let mut say = |message: &str| say(messages, message);
+    let visitor = Visitor::new(client, Fonts::none());
+    let Visit { page, problem } = visitor.visit(|loader| Page::open_for_reading(url, loader));
+    let form = page.form();
+    let (reading, outcome) = read(&page, problem.as_ref(), None, &mut say);
+    // It takes far more memory than the text.
+    drop(page);
+    let Some(reading) = reading else {
+        return outcome;
     };
+    let width = options.width.filter(|_| form != Form::Text);
+    let printed = print(reading, Options { width, ..options });
+    write(&printed, output, &mut say).unwrap_or(outcome)
+}
 
-    let (page, problem) = load(url, client);
+/// Says something that is not from the page. Nobody may be listening, and then there
+/// is nobody to tell either.
+pub(crate) fn say(messages: &mut impl Write, message: &str) {
+    let _ = writeln!(messages, "batbut: {}", text::visible(message));
+}
+
+/// Writes what is on a page. Returns an outcome only if that did not work.
+pub(crate) fn write(
+    printed: &str,
+    output: &mut impl Write,
+    say: &mut dyn FnMut(&str),
+) -> Option<Outcome> {
+    let written = output.write_all(printed.as_bytes());
+    match written.and_then(|()| output.flush()) {
+        // Such as `head`, which stops once it has enough.
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+            say(&format!("the text cannot be written: {error}"));
+            Some(Outcome::Failed)
+        }
+        _ => None,
+    }
+}
+
+/// Reads a page that was loaded, and says what there is to know about it.
+pub(crate) fn read(
+    page: &Page,
+    problem: Option<&Problem>,
+    marks: Option<&Marks>,
+    say: &mut dyn FnMut(&str),
+) -> (Option<Reading>, Outcome) {
     let address = short(page.url());
     let is_image = page.form() == Form::Image;
     let failure = page
@@ -76,7 +115,7 @@ pub fn dump(
         .or(is_image.then_some("this is an image, and has no text"));
     if let Some(failure) = failure {
         say(&format!("{address}: {failure}"));
-        return Outcome::Failed;
+        return (None, Outcome::Failed);
     }
     let is_refused = page.status().is_some_and(|status| status >= 400);
     match page.status() {
@@ -91,7 +130,7 @@ pub fn dump(
     match problem {
         Some(Problem::Endless) => say("this page keeps leading to other pages"),
         Some(Problem::Lost { url, reason, .. }) => {
-            let address = short(&url);
+            let address = short(url);
             say(&format!(
                 "it leads to {address}, which cannot be opened: {reason}"
             ));
@@ -99,12 +138,10 @@ pub fn dump(
         Some(Problem::WithoutScript) | None => {}
     }
 
-    let (form, lost) = (page.form(), page.lost_stylesheets());
-    let mut reading = page.read().expect("the page is loaded");
+    let mut reading = page.read(marks).expect("the page is loaded");
     reading.needs_script |= is_without_script && asks_for_script(&reading.text);
-    // It takes far more memory than the text.
-    drop(page);
-    let is_empty = reading.text.is_empty() && form == Form::Html;
+    let is_empty = reading.text.is_empty() && page.form() == Form::Html;
+    let lost = page.lost_stylesheets();
     if lost > 0 {
         let message = "stylesheets are missing, so text that they hide may be here";
         say(&format!("{lost} {message}"));
@@ -126,24 +163,11 @@ pub fn dump(
         _ if is_empty => Outcome::Failed,
         false => Outcome::Readable,
     };
-
-    let width = options.width.filter(|_| form != Form::Text);
-    let printed = print(reading, Options { width, ..options });
-    match output
-        .write_all(printed.as_bytes())
-        .and_then(|()| output.flush())
-    {
-        // Such as `head`, which stops once it has enough.
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
-            say(&format!("the text cannot be written: {error}"));
-            Outcome::Failed
-        }
-        _ => outcome,
-    }
+    (Some(reading), outcome)
 }
 
 /// What went wrong while going from one page to the next.
-enum Problem {
+pub(crate) enum Problem {
     /// Each leads to another one.
     Endless,
     /// The next one cannot be opened, but this one has something to read. That is not
@@ -157,59 +181,93 @@ enum Problem {
     WithoutScript,
 }
 
-/// Loads a page for reading, or the one that it leads to. It always has content
-/// afterwards, if only an error.
-fn load(url: Url, client: Client) -> (Page, Option<Problem>) {
-    let deadline = Instant::now() + MAX_TIME;
-    let client = Arc::new(client);
-    let open = |open: &dyn Fn(Loader) -> Page| {
+/// Opens pages for somebody who does not look at them in a window.
+pub(crate) struct Visitor {
+    client: Arc<Client>,
+    fonts: Fonts,
+    /// For all pages that lead to each other.
+    deadline: Instant,
+}
+
+/// A page with content, if only an error.
+pub(crate) struct Visit {
+    pub page: Page,
+    pub problem: Option<Problem>,
+}
+
+impl Visitor {
+    pub fn new(client: Client, fonts: Fonts) -> Self {
+        Self {
+            client: Arc::new(client),
+            fonts,
+            deadline: Instant::now() + MAX_TIME,
+        }
+    }
+
+    pub fn into_fonts(self) -> Fonts {
+        self.fonts
+    }
+
+    /// Waits for the page that `open` starts to load. Also returns where the rest comes
+    /// in, such as images.
+    pub fn open(&self, open: impl FnOnce(Loader) -> Page) -> (Page, Receiver<Event>) {
         let (sender, events) = channel();
-        let loader = Loader::new(client.clone(), move |event| {
+        let loader = Loader::new(self.client.clone(), move |event| {
             // Fails once the page is read, when nobody wants to know anymore.
             let _ = sender.send(event);
         });
-        let fonts = Fonts::none();
         let mut page = open(loader);
         while page.content().is_none() {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = self.deadline.saturating_duration_since(Instant::now());
             match events.recv_timeout(left) {
-                Ok(event) => page.handle(event, &fonts),
-                Err(_) => page.stop_waiting(&fonts),
+                Ok(event) => page.handle(event, &self.fonts),
+                Err(_) => page.stop_waiting(&self.fonts),
             };
         }
-        page
-    };
-    let mut page = open(&|loader| Page::open_for_reading(url.clone(), loader));
-    let mut is_without_script = false;
-    for count in 0.. {
-        // Many pages for errors lead to the start of the site, which is not what
-        // was asked for.
-        let is_refused = page.status().is_some_and(|status| status >= 400);
-        let Some(refresh) = page.refresh().filter(|_| !is_refused) else {
-            break;
-        };
-        let url = refresh.url;
-        if count == MAX_REFRESHES {
-            return (page, Some(Problem::Endless));
-        }
-        let next = open(&|loader| page.follow(url.clone(), loader));
-        let is_image = next.form() == Form::Image;
-        if let Some(reason) = next.failure().or(is_image.then_some("this is an image"))
-            && page.read().is_some_and(|reading| !reading.text.is_empty())
-        {
-            let reason = reason.to_owned();
-            let is_stub = refresh.is_immediate;
-            let problem = Problem::Lost {
-                url,
-                reason,
-                is_stub,
-            };
-            return (page, Some(problem));
-        }
-        page = next;
-        is_without_script |= refresh.is_without_script;
+        (page, events)
     }
-    (page, is_without_script.then_some(Problem::WithoutScript))
+
+    /// The same, and goes on to the page that it leads to without a click.
+    pub fn visit(&self, open: impl FnOnce(Loader) -> Page) -> Visit {
+        let mut page = self.open(open).0;
+        let mut is_without_script = false;
+        let mut problem = None;
+        for count in 0.. {
+            // Many pages for errors lead to the start of the site, which is not what
+            // was asked for.
+            let is_refused = page.status().is_some_and(|status| status >= 400);
+            let Some(refresh) = page.refresh().filter(|_| !is_refused) else {
+                break;
+            };
+            let url = refresh.url;
+            if count == MAX_REFRESHES {
+                problem = Some(Problem::Endless);
+                break;
+            }
+            let next = self
+                .open(|loader| page.follow(url.clone(), Ask::Get, loader))
+                .0;
+            let is_image = next.form() == Form::Image;
+            if let Some(reason) = next.failure().or(is_image.then_some("this is an image"))
+                && page
+                    .read(None)
+                    .is_some_and(|reading| !reading.text.is_empty())
+            {
+                problem = Some(Problem::Lost {
+                    url,
+                    reason: reason.to_owned(),
+                    is_stub: refresh.is_immediate,
+                });
+                break;
+            }
+            page = next;
+            is_without_script |= refresh.is_without_script;
+        }
+        Visit {
+            page,
+            problem: problem.or(is_without_script.then_some(Problem::WithoutScript)),
+        }
+    }
 }
 
 /// Whether a page only says that it needs JavaScript. Others that are for browsers
@@ -219,12 +277,12 @@ fn asks_for_script(text: &str) -> bool {
 }
 
 /// An address for what batbut says. Pages and servers can make them very long.
-fn short(url: &Url) -> String {
+pub(crate) fn short(url: &Url) -> String {
     let mut address: String = url.as_str().chars().take(MAX_SAID).collect();
     if address.len() < url.as_str().len() {
         address.push('…');
     }
-    address
+    without_brackets(&address)
 }
 
 /// Everything that is printed for a page.
@@ -333,7 +391,7 @@ fn is_l(c: char) -> bool {
 
 /// Encodes `[` and `]` in an address, so that it cannot contain the number of
 /// another one. They only mean something in the name of a server.
-fn without_brackets(address: &str) -> String {
+pub(crate) fn without_brackets(address: &str) -> String {
     let server = address.find("://").map_or(0, |end| end + 3);
     let path = address[server..]
         .find(['/', '?', '#'])
@@ -344,7 +402,7 @@ fn without_brackets(address: &str) -> String {
 
 /// Breaks paragraphs between words so that they are at most `width` columns wide
 /// where possible. Tables and `code` stay as they are.
-fn wrap(text: &str, code: &[Range<usize>], width: usize) -> String {
+pub(crate) fn wrap(text: &str, code: &[Range<usize>], width: usize) -> String {
     let mut wrapped = String::with_capacity(text.len() + text.len() / 32);
     let mut code = code.iter().peekable();
     let mut start = 0;

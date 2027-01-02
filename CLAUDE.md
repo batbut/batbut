@@ -49,7 +49,7 @@ tahap ada di `README.md`.
 - Jangan menulis lebih ringan dari browser atau alat lain sebelum diukur sendiri.
 - Kode sendiri tidak memakai `unsafe`.
 
-- Tujuan lain selain jendela sendiri: terminal (`--dump`, `--tui`), agen AI (`--mcp`), dan
+- Tujuan lain selain jendela sendiri: terminal (`read`, `--tui`), agen AI (`open`, `click`, dan lainnya), dan
   menggantikan WebView2 di aplikasi lain (langkah W1-W6 di `README.md`). Rancangannya di
   repo `riset`, folder `desain`. Semua memakai engine yang sama, tanpa Chrome.
 - JavaScript dari web tidak menyala sebelum ada sandbox (tahap 7).
@@ -70,9 +70,10 @@ tahap ada di `README.md`.
 Alur: `html.rs` → `dom.rs` → `style.rs` → `layout.rs` → `paint.rs` → `window.rs`.
 `page.rs` mengurus halaman dari alamat sampai siap ditata, memakai `loader.rs`
 (thread yang hanya hidup saat ada pekerjaan) → `net.rs` → `cache.rs`; gambar di
-`images.rs` dan `decode.rs`. `--dump` memakai jalur tanpa jendela: `page.rs` →
-`read.rs` (DOM dan style menjadi teks) → `dump.rs`. Hanya `paint.rs` dan `window.rs` yang boleh tahu soal
-piksel dan jendela, supaya engine bisa dipakai tanpa jendela.
+`images.rs` dan `decode.rs`. `batbut read` (nama lamanya `--dump`) memakai jalur tanpa jendela: `page.rs` →
+`read.rs` (DOM dan style menjadi teks) → `dump.rs`. Perintah tab ada di `tabs.rs`, dengan `forms.rs` (isian dan
+pengiriman form), `cookies.rs`, `proxy.rs`, dan `shot.rs` (layout → PNG). Hanya `paint.rs`, `shot.rs`, dan
+`window.rs` yang boleh tahu soal piksel, supaya engine bisa dipakai tanpa jendela.
 CSS dibaca `css.rs`, selector dicocokkan `selector.rs`, font diatur `fonts.rs`, dan
 gaya bawaan browser ada di `ua.css`.
 
@@ -82,15 +83,38 @@ gaya bawaan browser ada di `ua.css`.
   lain. `Client` punya dua agent: `public` hanya ke internet, `local` hanya ke
   jaringan sendiri. Agent yang mendapat jawaban yang menentukan `is_local`, bukan
   nama situsnya. Halaman dari server lokal tidak pernah disimpan di cache.
-- `Reach` (`net.rs`) berisi izin dari orang: `--local` dan `--site`. Keduanya hanya
-  dibaca sebelum `--dump`, supaya izin `batbut --dump *` di program agen tidak ikut
-  mengizinkan yang lain. Tanpa `--local`, `main.rs` hanya memeriksa apakah ada berkas
+- Izin dari orang (`--local`, `--site`, `--proxy`, `--send`) hanya dibaca sebelum
+  perintahnya, supaya izin `batbut read *` di program agen tidak ikut mengizinkan yang
+  lain. Jangan pernah menerimanya sesudah perintah. `--local` dan `--site` ada di `Reach`
+  (`net.rs`). Tanpa `--local`, `main.rs` hanya memeriksa apakah ada berkas
   atau folder di folder ini yang namanya sama dengan bagian pertama alamatnya (`is_here`);
   jalur lain bisa menghubungi komputer lain. Di cache, unduhan tanpa `--local` punya
   kunci berawalan `public`.
 - Alamat internet milik komputer ini, dan jaringan IPv6 /64-nya, dihitung lokal
   (`route` di `net.rs`). Nama seperti `.local` dan `.lan` ditolak tanpa `--local` sebelum
   DNS ditanya.
+- Proxy gagal tertutup: kalau diminta tetapi tidak bisa dipakai, tidak ada sambungan
+  langsung sebagai gantinya. Dengan proxy, cache bersama dan pemeriksa sertifikat bawaan
+  sistem tidak dipakai, dan nama situs tidak ditanyakan ke DNS dari sini.
+- Setiap perintah tab adalah satu proses; keadaannya di `tabs/<N>/` di folder cache.
+  Siapa pun yang memakai atau menutup tab harus memegang `lock`-nya dulu (`Tabs::wait`), dan yang
+  menutup menghapus `state` lebih dulu. Saat melanjutkan tab, stylesheet yang dulu tidak datang
+  tidak diminta lagi.
+  Nomor `[e12]` unik di semua tab, dan baru mulai dari 1 lagi setelah sehari tanpa tab.
+  Hanya yang terlihat yang bisa diklik; kotak centang yang disembunyikan tetapi digambar oleh
+  `<label>`-nya mendapat nomor di label itu. Teks halaman yang menirunya diubah. Isian disimpan sebagai `Edit` dan
+  diulang setelah halamannya di-parse; `fingerprint` (hash isi berkasnya) memastikan halamannya
+  masih sama, dan juga kunci untuk jawaban form, karena banyak jawaban bisa beralamat sama.
+  `is_local` di `Place` menjaga supaya memuat ulang halaman internet tidak bisa menjangkau
+  jaringan lokal.
+- Yang bisa mengubah sesuatu di server (POST) hanya dikirim dengan `--send`, dan jawabannya
+  tidak pernah diminta ulang. Kata sandi, nomor kartu, dan berkas tidak pernah diisi.
+- Cookie hanya di tab dan hanya untuk dokumen, tidak pernah untuk gambar dan stylesheet.
+- `skills/batbut/SKILL.md` adalah petunjuk untuk agen: perbarui kalau perintahnya berubah, lalu
+  jalankan `.github/skill.sh` di repo situs, yang menyajikan salinannya.
+- `visibility: hidden` ada di `Style::is_hidden`, dan anaknya bisa terlihat lagi. Tanyakan lewat
+  `Styles::is_invisible` dan `is_missing`, yang dihitung sekali untuk seluruh halaman. `<html>` dan
+  `<body>` selalu dianggap terlihat, karena ada halaman yang baru menampilkannya lewat script.
 - Selector yang tidak bisa dinilai (`Part::Unsure`, misalnya `:has()`) tidak pernah cocok,
   dan `:not()` di sekitarnya membuang aturannya. Jangan ditebak: teks yang tersembunyi bisa
   tampil, atau sebaliknya. `Part::State` untuk keadaan yang terbaca dari atribut, dan
@@ -102,7 +126,7 @@ gaya bawaan browser ada di `ua.css`.
   berlipat ganda. Setiap pemakaian induk mengurangi `room` sebanyak jumlah selectornya.
 - Pembaca nilai CSS harus berhenti di `{`. Isi aturan dicoba dulu sebagai deklarasi, jadi
   nilai yang dibaca sampai habis membuat waktunya kuadratik (`background`, `font_family`).
-- `<meta http-equiv=refresh>` hanya diikuti di `--dump` (`dump::load`). Halaman
+- `<meta http-equiv=refresh>` hanya diikuti di `read` dan tab (`dump::Visitor`). Halaman
   berikutnya dibuka dengan halaman sebelumnya sebagai asal, jadi semua aturan halaman
   tetap berlaku.
 - Yang dicetak ke stdout hanya isi halaman, dan ke stderr hanya kata-kata batbut.
@@ -120,7 +144,11 @@ gaya bawaan browser ada di `ua.css`.
   `MAX_STYLESHEET_TEXT`, `MAX_STYLESHEET_TIME`, dan `MAX_REFRESH_NODES` (`page.rs`),
   `MAX_WAITING_PIXELS` (`loader.rs`),
   `MAX_PARAGRAPH`, `MAX_SPANS`, dan `MAX_SAVED_BLOCKS` (`layout.rs`), `MAX_LAYERS`
-  dan `MAX_GLYPH_BYTES` (`paint.rs`). Kalau batasnya tercapai, sisa halaman tampil
+  dan `MAX_GLYPH_BYTES` (`paint.rs`), `MAX_CONTROLS`, `MAX_TYPED`, `MAX_SENT`,
+  `MAX_WORDS`, dan `MAX_FORM_NAME` (`forms.rs`), `MAX_NAME`, `MAX_ROLE`, `MAX_OPTIONS`, `MAX_OPTION`, dan `MAX_BUTTON_NODES`
+  (`read.rs`), `MAX_ROWS`, `MAX_COLUMNS`, `MAX_CHOSEN`, dan `MAX_DOTS` untuk kotak isian
+  (`layout.rs`), `MAX_WIDTH`, `MAX_HEIGHT`, dan `MAX_TIME` (`shot.rs`), semua `MAX_` di
+  `tabs.rs` (yang disimpan di disk) dan `cookies.rs`. Kalau batasnya tercapai, sisa halaman tampil
   lebih sederhana; halamannya tidak ditolak.
 - User-Agent jujur menyebut batbut: `batbut/<versi> (+https://batbut.github.io)`.
   Situsnya ada di repo `git@github.com:batbut/batbut.github.io.git`, dan bagian
@@ -174,5 +202,5 @@ Batasan yang sudah diketahui:
 - Tombol End menata sisa halaman sekaligus: HTML 1,2 MB butuh sekitar 1,4 detik.
 - `html5ever` melambat kuadratik pada tag yang tidak ditutup, jadi halaman seperti
   itu terpotong setelah 10 detik (`MAX_TIME` di `html.rs`). Selama itu jendelanya diam.
-- `--dump` tidak membaca teks di dalam SVG, dan kehilangan pangkat di rumus KaTeX
+- `read` tidak membaca teks di dalam SVG, dan kehilangan pangkat di rumus KaTeX
   karena MathML-nya ada di kotak 1 piksel.

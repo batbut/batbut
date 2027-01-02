@@ -274,6 +274,15 @@ impl TreeSink for Sink {
         }
     }
 
+    fn associate_with_form(
+        &self,
+        target: &NodeId,
+        form: &NodeId,
+        _nodes: (&NodeId, Option<&NodeId>),
+    ) {
+        self.dom.borrow_mut().set_form(*target, *form);
+    }
+
     fn remove_from_parent(&self, target: &NodeId) {
         self.dom.borrow_mut().detach(*target);
     }

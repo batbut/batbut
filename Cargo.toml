@@ -30,10 +30,13 @@ png = "0.18.1"
 # `aws-lc-rs` is larger than `ring`, but what is sent stays secret even from
 # somebody who records it now and has a quantum computer later.
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+# Already used by ureq on Linux. With a proxy, it reads the certificates on other systems
+# too, because their own way to check them goes around the proxy.
+rustls-native-certs = "0.8.5"
 softbuffer = "0.4.8"
 unicode-script = "0.5.8"
 unicode-width = { version = "0.2.3", default-features = false }
-ureq = { version = "3.6.1", default-features = false, features = ["gzip", "platform-verifier", "rustls-no-provider"] }
+ureq = { version = "3.6.1", default-features = false, features = ["gzip", "platform-verifier", "rustls-no-provider", "socks-proxy"] }
 # Cargo.lock keeps `idna_adapter` at 1.0.0, which leaves out a large Unicode
 # table. Domain names with other characters than ASCII have to be in Punycode.
 url = "2.5.9"

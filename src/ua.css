@@ -55,6 +55,26 @@ sub { font-size: smaller; vertical-align: sub; }
 sup { font-size: smaller; vertical-align: super; }
 center, th, caption { text-align: center; }
 nobr { white-space: nowrap; }
+
+/* Form controls are drawn as text, see `open_control` in layout.rs. Display, fonts,
+   margins, padding and borders also decide how read.rs puts them into text, so they stay
+   as they are. A width without a style is no border there, but `border_width` in
+   layout.rs draws one unless the page sets another. */
+button, input, select, textarea {
+  color: black;
+  background: #f4f4f4;
+  border-width: 1px;
+  text-align: start;
+}
+button,
+input:is([type=button i], [type=file i], [type=image i], [type=reset i], [type=submit i]) {
+  background: #dddddd;
+  text-align: center;
+}
+select { background: #dddddd; }
+input[type=radio i] { color: inherit; background: none; }
+:is(button, input, select, textarea):disabled { color: gray; }
+
 pre { white-space: pre; }
 textarea { white-space: pre-wrap; }
 

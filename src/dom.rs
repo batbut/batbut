@@ -14,7 +14,7 @@ use html5ever::{Attribute, LocalName, QualName, local_name, ns};
 const MAX_TEXT: usize = 16 << 10;
 
 /// Number of a node in its [`Dom`]. Never zero, so `Option<NodeId>` is 4 bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(NonZeroU32);
 
 impl NodeId {
@@ -61,6 +61,9 @@ pub struct Dom {
     pub is_cut: bool,
     /// The name of the element that the address points to, if it points to one.
     pub target: Option<String>,
+    /// Parts of forms and the form that was open when they came, in the order of
+    /// their numbers. In old pages with tables, they are often not inside of it.
+    forms: Vec<(NodeId, NodeId)>,
 }
 
 impl Default for Dom {
@@ -69,6 +72,7 @@ impl Default for Dom {
             nodes: Vec::new(),
             is_cut: false,
             target: None,
+            forms: Vec::new(),
         };
         dom.create(NodeData::Document);
         dom
@@ -179,6 +183,63 @@ impl Dom {
         }
     }
 
+    /// Remembers that `form` was open when the parser made `part`, which has to be the
+    /// newest one.
+    pub(crate) fn set_form(&mut self, part: NodeId, form: NodeId) {
+        if self.forms.last().is_none_or(|(last, _)| *last < part) {
+            self.forms.push((part, form));
+        }
+    }
+
+    /// The form that was open when the parser made `part`.
+    pub(crate) fn form(&self, part: NodeId) -> Option<NodeId> {
+        let place = self.forms.binary_search_by_key(&part, |(part, _)| *part);
+        place.ok().map(|place| self.forms[place].1)
+    }
+
+    /// Changes an attribute, or takes it away if there is no value. Does nothing if
+    /// `id` is not an element.
+    pub(crate) fn set_attribute(&mut self, id: NodeId, name: &LocalName, value: Option<&str>) {
+        let NodeData::Element(element) = &mut self.node_mut(id).data else {
+            return;
+        };
+        let attributes = &mut element.attributes;
+        let old = attributes
+            .iter()
+            .position(|attribute| attribute.name.local == *name);
+        match (old, value) {
+            (Some(old), Some(value)) => attributes[old].value = StrTendril::from(value),
+            (Some(_), None) => attributes.retain(|attribute| attribute.name.local != *name),
+            (None, Some(value)) => attributes.push(Attribute {
+                name: QualName::new(None, ns!(), name.clone()),
+                value: StrTendril::from(value),
+            }),
+            (None, None) => {}
+        }
+    }
+
+    /// Replaces everything in `parent` with `text`. The first text that was there is
+    /// used again, because the numbers of nodes follow the order of the page.
+    pub(crate) fn set_text(&mut self, parent: NodeId, text: &str) {
+        let is_text = |child: &NodeId| matches!(self.node(*child).data, NodeData::Text(_));
+        let old = self.node(parent).first_child.filter(is_text);
+        while let Some(child) = self.node(parent).first_child {
+            self.detach(child);
+        }
+        if text.is_empty() {
+            return;
+        }
+        let text = NodeData::Text(StrTendril::from(text));
+        let child = match old {
+            Some(old) => {
+                self.node_mut(old).data = text;
+                old
+            }
+            None => self.create(text),
+        };
+        self.append(parent, child);
+    }
+
     /// Opens every `<details>`, for those who cannot click on it.
     pub fn open_details(&mut self) {
         let open = QualName::new(None, ns!(), local_name!("open"));
@@ -244,6 +305,7 @@ impl Dom {
     /// Releases memory reserved for nodes that were never added.
     pub(crate) fn shrink_to_fit(&mut self) {
         self.nodes.shrink_to_fit();
+        self.forms.shrink_to_fit();
     }
 
     fn link(

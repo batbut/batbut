@@ -12,7 +12,7 @@ use url::Url;
 use crate::decode::{self, Decoded};
 use crate::dom::NodeId;
 use crate::images::Sizing;
-use crate::net::{Client, Error, Kind, Origin, Response};
+use crate::net::{Ask, Client, Error, Kind, Origin, Response};
 use crate::text;
 
 /// Enough to hide that most of the time goes into waiting for servers.
@@ -26,6 +26,7 @@ const MAX_WAITING_PIXELS: usize = 16_000_000;
 pub enum Job {
     Document {
         url: Url,
+        ask: Ask,
         /// The one that leads there, if it was not a person.
         page: Option<Origin>,
     },
@@ -209,11 +210,8 @@ impl Shared {
 
     fn run(&self, job: Job) -> Event {
         match job {
-            Job::Document { url, page } => {
-                let response = self
-                    .client
-                    .fetch(&url, Kind::Document, page.as_ref(), false);
-                Event::Document(response)
+            Job::Document { url, ask, page } => {
+                Event::Document(self.client.fetch_document(&url, &ask, page.as_ref()))
             }
             Job::Stylesheet { node, url, page } => {
                 let response = self
@@ -314,6 +312,7 @@ mod tests {
         loader.0.queue().threads = MAX_THREADS;
         loader.load(Job::Document {
             url: url.clone(),
+            ask: Ask::Get,
             page: None,
         });
         loader.load(Job::Stylesheet {

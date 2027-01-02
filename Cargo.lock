@@ -138,6 +138,7 @@ dependencies = [
  "image-webp",
  "png",
  "rustls",
+ "rustls-native-certs",
  "softbuffer",
  "unicode-script",
  "unicode-width",

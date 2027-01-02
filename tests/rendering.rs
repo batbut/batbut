@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use batbut::css::FontFamily;
+use batbut::css::{FontFamily, Side};
 use batbut::dom::{Dom, Element, NodeData, NodeId};
 use batbut::fonts::Fonts;
 use batbut::images::{Bitmap, Image, Images};
@@ -217,12 +217,12 @@ fn scale_applies_to_text_and_boxes() {
     assert_eq!(layout.rects[0].right - layout.rects[0].left, 2);
 }
 
-#[test]
-fn deep_nesting_does_not_overflow_the_stack() {
-    // Built by hand because the parser gets slow at this depth.
+/// That many elements in each other around a text, and the innermost one. Built by hand
+/// because the parser gets slow at this depth.
+fn nested(depth: usize) -> (Dom, NodeId) {
     let mut dom = Dom::default();
     let mut parent = Dom::DOCUMENT;
-    for _ in 0..100_000 {
+    for _ in 0..depth {
         let div = dom.create(NodeData::Element(Element {
             name: QualName::new(None, ns!(html), local_name!("div")),
             attributes: Vec::new(),
@@ -231,7 +231,12 @@ fn deep_nesting_does_not_overflow_the_stack() {
         parent = div;
     }
     dom.append_text(parent, "deep".into());
+    (dom, parent)
+}
 
+#[test]
+fn deep_nesting_does_not_overflow_the_stack() {
+    let (dom, _) = nested(100_000);
     assert_eq!(Page::from_dom(dom).lay_out(800, 1.0).lines.len(), 1);
 }
 
@@ -1128,4 +1133,371 @@ fn piles_of_layers_are_cut_off() {
     assert_eq!(last(100, &tiny), 100);
     let painted = last(600, &tiny);
     assert!((200..400).contains(&painted), "{painted}");
+}
+
+const GRAY: Color = Color::rgb(128, 128, 128);
+const FIELD: Color = Color::rgb(0xf4, 0xf4, 0xf4);
+const BUTTON: Color = Color::rgb(0xdd, 0xdd, 0xdd);
+
+/// Whether two pages look the same.
+fn look_alike(a: &str, b: &str) -> bool {
+    let size = |page| (lay_out(page, 600, 1.0).height, pixels(page, 600, 400));
+    size(a) == size(b)
+}
+
+fn count(page: &str, color: Color) -> usize {
+    let color = color.0 & 0xff_ffff;
+    let pixels = pixels(page, 600, 400);
+    pixels.iter().filter(|&&p| p & 0xff_ffff == color).count()
+}
+
+fn first(page: &Page, name: &str) -> NodeId {
+    let is_it = |&node: &NodeId| matches!(&page.dom.node(node).data, NodeData::Element(element) if &*element.name.local == name);
+    page.dom.page_nodes().find(is_it).unwrap()
+}
+
+#[test]
+fn fields_show_their_value_in_a_box() {
+    // A space, the text, half of an em for each of the 2 other characters, and the edge.
+    let right = 8 + 16 * 3 + 21;
+    let boxed = [
+        ([8, 9, right, 31], FIELD),
+        ([8, 9, right, 10], GRAY),
+        ([right - 1, 9, right, 31], GRAY),
+        ([8, 30, right, 31], GRAY),
+        ([8, 9, 9, 31], GRAY),
+    ];
+    assert_eq!(rects("<input size=4 value=ab>", 800), boxed);
+    assert_eq!(rects("<input size=4 placeholder=ab>", 800), boxed);
+    assert_eq!(rects("<input type=new size=4 value=ab>", 800), boxed);
+
+    // The hint is only there without a value, and not as dark.
+    let filled = "<input value=ab placeholder=abcd>";
+    assert!(look_alike(filled, "<input value=ab>"));
+    assert!(look_alike(
+        "<input value='' placeholder=ab>",
+        "<input placeholder=ab>"
+    ));
+    let black = Color::rgb(0, 0, 0);
+    assert!(count("<input value=ab>", black) > 300);
+    assert_eq!(count("<input placeholder=ab>", black), 0);
+    // The text around it stays where it is.
+    assert_eq!(lines("aa <input> bb", 800)[0].0, 8);
+    assert_eq!(tops("aa <input> bb").len(), 1);
+}
+
+#[test]
+fn passwords_are_never_drawn() {
+    let field = |value: &str| format!("<input type=PassWord size=30 value='{value}'>");
+    assert!(look_alike(&field("secret"), &field("abcdef")));
+    assert!(!look_alike(&field("secret"), &field("abc")));
+    // Nor is the exact length of long ones.
+    assert!(look_alike(
+        &field(&"a".repeat(20)),
+        &field(&"b c".repeat(500))
+    ));
+}
+
+#[test]
+fn hidden_controls_stay_away() {
+    for control in [
+        "<input type=hidden value=secret>",
+        "<input type=HIDDEN value=secret style='display:block; width:99px'>",
+        "<input value=x style='display:none'>",
+        "<input type=checkbox style='width:1px; height:1px'>",
+        "<select style='display:none'><option>x</select>",
+        "<datalist><option value=x>x</datalist>",
+        "<input value=x style='font-size:0'>",
+    ] {
+        assert!(look_alike(&format!("a{control}b"), "ab"), "{control}");
+        assert!(
+            look_alike(&format!("<p>a</p>{control}<p>b"), "<p>a</p><p>b"),
+            "{control}"
+        );
+    }
+}
+
+#[test]
+fn selects_show_only_what_is_chosen() {
+    let options = "<option>aaa<option>b<optgroup label=g><option SELECTED>\n c  c\n</optgroup>";
+    let alike = |a: &str, b: &str| {
+        let select = |options: &str| format!("x<select{options}</select>y");
+        assert!(look_alike(&select(a), &select(b)), "{a} and {b}");
+    };
+    alike(&format!(">{options}"), "><option>c c");
+    alike("><option>a<option>b", "><option>a");
+    alike("><option disabled>aaa<option>b", "><option>b");
+    alike(
+        "><optgroup disabled><option>aaa</optgroup><option>b",
+        "><option>b",
+    );
+    alike("><option selected>a<option selected>b", "><option>b");
+    alike("><option label=ab>x", "><option>ab");
+    alike(" multiple><option>a<option>b", ">");
+    alike(
+        " multiple><option selected>a<option>b<option selected>c",
+        "><option>a, c",
+    );
+}
+
+#[test]
+fn marks_show_whether_they_are_set() {
+    for kind in ["checkbox", "radio"] {
+        let plain = format!("<input type={kind}>a");
+        let set = format!("<input type={kind} checked>a");
+        assert!(!look_alike(&plain, &set));
+        // A space behind it is part of the distance.
+        assert!(look_alike(
+            &plain,
+            &format!("<input type={kind} value=x> a")
+        ));
+    }
+    assert!(!look_alike("<input type=radio>", "<input type=checkbox>"));
+}
+
+#[test]
+fn buttons_show_what_they_are_for() {
+    let right = 8 + 16 * 3 + 5;
+    assert_eq!(
+        rects("<button>ab</button>", 800)[0],
+        ([8, 9, right, 31], BUTTON)
+    );
+    for button in [
+        "<input type=submit value=ab>",
+        "<input type=button value=ab>",
+        "<input type=reset value=ab>",
+        "<input type=image alt=ab src=x>",
+        "<button> <span>ab</span> </button>",
+    ] {
+        assert_eq!(rects(button, 800).len(), 5, "{button}");
+        assert_eq!(rects(button, 800)[0].1, BUTTON, "{button}");
+    }
+    assert!(look_alike(
+        "<input type=submit>",
+        "<input type=submit value=Submit>"
+    ));
+    assert!(look_alike(
+        "<input type=reset>",
+        "<input type=reset value=Reset>"
+    ));
+    assert!(!look_alike(
+        "<input type=submit value=''>",
+        "<input type=submit>"
+    ));
+    // Blocks in a button do not leave its box.
+    let blocks = "<button><div>a</div><div>b</div></button>";
+    assert!(look_alike(blocks, "<button>a b </button>"));
+}
+
+#[test]
+fn text_areas_have_their_rows() {
+    let heights = |rows| {
+        let page = format!("<textarea rows={rows} cols=5>a\nb</textarea>");
+        let rects = rects(&page, 800);
+        rects[0].0[3] - rects[0].0[1]
+    };
+    // 19.2 pixels for each, and the borders.
+    assert_eq!([heights(1), heights(3), heights(10)], [21, 60, 194]);
+    // More text than fits is not drawn.
+    let text = "a\n".repeat(50_000);
+    assert_eq!(
+        lines(&format!("<textarea rows=3>{text}</textarea>"), 800).len(),
+        3
+    );
+    assert_eq!(lines("<textarea>\na\nb</textarea>", 800).len(), 2);
+    assert_eq!(lines("<textarea placeholder=abc></textarea>", 800).len(), 1);
+}
+
+#[test]
+fn pages_can_style_their_controls() {
+    for style in ["border:0", "border:none", "border-width:0"] {
+        let page = format!("<input style='background:none; {style}' value=a>");
+        assert_eq!(rects(&page, 800), [], "{style}");
+        let page = format!("<button style='display:block; background:none; {style}'>a</button>");
+        assert_eq!(rects(&page, 800), [], "{style}");
+    }
+    let colors = |page: &str| -> Vec<_> { rects(page, 800).iter().map(|rect| rect.1).collect() };
+    let page = "<style>input { border-color: blue; background: red }</style><input>";
+    assert_eq!(colors(page), [RED, BLUE, BLUE, BLUE, BLUE]);
+    let page = "<button style='border-bottom:2px solid red'>a</button>";
+    assert_eq!(colors(page), [BUTTON, GRAY, GRAY, RED, GRAY]);
+    // Without a style, there is no border on anything else.
+    assert_eq!(rects("<div style='border-width:1px'>a</div>", 800), []);
+
+    // As blocks, they are as wide as the page says.
+    let page = "<input style='display:block; width:100px; border:0' value=ab>";
+    assert_eq!(rects(page, 800), [([8, 8, 108, 27], FIELD)]);
+    let page = "<input style='display:block; width:50%; border:0'>";
+    assert_eq!(rects(page, 216), [([8, 8, 108, 27], FIELD)]);
+}
+
+#[test]
+fn controls_without_space_between_them_can_wrap() {
+    let page = "<input size=8 value=abc>".repeat(20);
+    let lines = lines(&page, 400);
+    assert!(lines.len() > 5, "{lines:?}");
+    assert_eq!(rects(&page, 400).len(), 20 * 5);
+    assert!(rects(&page, 400).iter().all(|(rect, _)| rect[2] <= 400));
+}
+
+#[test]
+fn controls_cannot_be_endless() {
+    let long = "a-b ".repeat(100_000);
+    let glyphs = |page: &str| lines(page, 800).iter().map(|line| line.1).sum::<usize>();
+    for page in [
+        format!("<input size=999999999 value='{long}'>"),
+        format!("<input placeholder='{long}'>"),
+        format!("<input style='width:1000000px' value='{long}'>"),
+        format!("<input style='display:block' value='{long}'>"),
+        format!("<input type=submit value='{long}'>"),
+        format!("<input type=image alt='{long}'>"),
+        format!("<select><option>{long}</select>"),
+        format!("<select><option label='{long}'>x</select>"),
+        format!(
+            "<select multiple>{}</select>",
+            "<option selected>abc".repeat(10_000)
+        ),
+    ] {
+        // Punctuation is followed by something that is not visible.
+        let glyphs = glyphs(&page);
+        assert!(glyphs > 2 && glyphs < 250, "{glyphs} for {}", &page[..40]);
+    }
+    let page = format!("<textarea rows=99999999 cols=99999999>{long}</textarea>");
+    assert!(glyphs(&page) <= 100 * 101);
+    assert!(lay_out(&page, 800, 1.0).height < 5000.0);
+
+    // Many of them are many lines at most.
+    for control in ["<input>", "<button>", "<input type=checkbox>", "<select>"] {
+        let layout = lay_out(&control.repeat(20_000), 800, 1.0);
+        assert!(layout.height > 1000.0, "{control}");
+    }
+}
+
+/// Where the first `name` is, rounded.
+fn place(html: &str, name: &str) -> i32 {
+    let mut page = Page::new(html);
+    let node = first(&page, name);
+    let mut layout = page.start(800);
+    let (content, fonts) = page.parts();
+    let top = layout.top_of(content, fonts, node).unwrap();
+    top.round() as i32
+}
+
+#[test]
+fn places_of_elements() {
+    let html = "<p>a<br>b <b>c</b> d<div><i>e</i></div><u style='display:none'>f</u><s></s>\
+                <form><input value=x></form>";
+    let places = ["p", "b", "div", "i", "u", "s", "form", "input"].map(|name| place(html, name));
+    // The second line, and what comes after the margin.
+    let (second, below) = (16 + 19, 70);
+    // What is not visible is where it would be.
+    let after = 90;
+    assert_eq!(
+        places,
+        [16, second, below, below, after, after, after, after]
+    );
+    assert_eq!(place("<table><tr><td>a</table><b>b</b>", "b"), 8 + 19);
+    assert_eq!(place("<table>aa<tr><td>b</table>", "td"), 8 + 19);
+    assert_eq!(place("<select><option>a<option>b</select>", "option"), 8);
+    assert_eq!(place("<button>a<p>b</p></button><div>c</div>", "p"), 8);
+}
+
+#[test]
+fn places_are_below_large_margins() {
+    let far = "style='margin-top: 900px'";
+    for (html, name) in [
+        (format!("<p {far}>a"), "p"),
+        (format!("<p {far}><b>a</b>"), "b"),
+        (format!("<b><p {far}>a</p></b>"), "b"),
+        (format!("<div><p {far}>a</div>"), "div"),
+        (format!("<p {far}></p>"), "p"),
+        (format!("<p {far}><input>"), "input"),
+        (format!("<textarea {far}>a</textarea>"), "textarea"),
+        (
+            "<input style='display:block; margin-top:900px'>".into(),
+            "input",
+        ),
+        (
+            "<img src=a width=9 height=9 style='display:block; margin-top:900px'>".into(),
+            "img",
+        ),
+        (
+            "<p style='margin-top:900px; padding-top:500px'></p>".into(),
+            "p",
+        ),
+        (
+            "<p style='margin-top:900px; padding-top:500px'>a".into(),
+            "p",
+        ),
+    ] {
+        assert_eq!(place(&html, name), 900, "{name} in {html}");
+    }
+}
+
+#[test]
+fn nodes_that_are_not_on_the_page_have_no_place() {
+    let mut page = Page::new("<p>a");
+    let removed = page.dom.create(NodeData::Text("x".into()));
+    let mut layout = page.start(800);
+    let (content, fonts) = page.parts();
+    assert_eq!(layout.top_of(content, fonts, removed), None);
+}
+
+#[test]
+fn places_in_deep_nesting_are_found() {
+    let (dom, innermost) = nested(100_000);
+    let mut page = Page::from_dom(dom);
+    for node in [first(&page, "div"), innermost] {
+        let mut layout = page.start(800);
+        let (content, fonts) = page.parts();
+        assert_eq!(layout.top_of(content, fonts, node), Some(0.0));
+    }
+}
+
+#[test]
+fn built_in_styles_of_controls_do_not_change_how_they_are_read() {
+    // Reading goes by everything but these. A border on one side is a line in a formula
+    // there, so a page that removes one of four must not leave three.
+    let html = "<u-b></u-b><button></button><input type=submit><select></select>";
+    let page = Page::new(html);
+    let plain = page.styles.get(first(&page, "u-b"));
+    for name in ["button", "input", "select"] {
+        let style = page.styles.get(first(&page, name));
+        assert!(
+            Side::ALL
+                .iter()
+                .all(|&side| style.border_width(side) == 0.0),
+            "{name}"
+        );
+        let mut style = style.clone();
+        style.color = plain.color;
+        style.background_color = plain.background_color;
+        style.text_align = plain.text_align;
+        style.border = plain.border;
+        assert_eq!(&style, plain, "{name}");
+    }
+}
+
+#[test]
+fn invisible_boxes_keep_their_place() {
+    let page = |style: &str| {
+        format!(
+            "<body style='margin: 0'><div style='{style}'>
+             <p style='background: red; border: 2px solid blue; margin: 0'>a <u>b</u></p>
+             <input value=x> <img width=20 height=20></div>c"
+        )
+    };
+    let (shown, hidden) = (page(""), page("visibility: hidden"));
+    assert!(rects(&shown, 200).len() > rects(&hidden, 200).len());
+    assert_eq!(rects(&hidden, 200), []);
+    let place = lines(&shown, 200).last().copied();
+    assert_eq!(lines(&hidden, 200).last().copied(), place);
+    let height = |page: &str| lay_out(page, 200, 1.0).height;
+    assert_eq!(height(&shown), height(&hidden));
+    let black = pixels(&hidden, 200, 200);
+    let black = black.iter().position(|&pixel| pixel != 0xff_ffff).unwrap();
+    assert!(black / 200 > 40, "only the last letter can be seen");
+    // Such as a menu that is not open.
+    let menu = "visibility: hidden; position: absolute";
+    assert_eq!(lines(&page(menu), 200), [(0, 1)]);
 }

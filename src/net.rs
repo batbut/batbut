@@ -4,26 +4,35 @@
 //! not: local files, devices in the home network, and anything unencrypted from
 //! a page that is encrypted.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustls::crypto::CryptoProvider;
 use ureq::config::Config;
-use ureq::http::{HeaderValue, Uri, header};
-use ureq::tls::{RootCerts, TlsConfig};
+use ureq::http::{self, HeaderValue, Method, Request, Uri, header};
+use ureq::tls::{Certificate, RootCerts, TlsConfig};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
-use ureq::{Agent, Body, Timeout};
+use ureq::unversioned::transport::{
+    ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
+use ureq::{Agent, Body, ProxyProtocol, SendBody, Timeout};
 use url::{Host, Url};
 
-use crate::cache::{Cache, Headers};
+use crate::cache::{Cache, Entry, Headers};
+use crate::cookies::{self, Cookies};
+use crate::proxy::{Proxies, Server};
 
 const MAX_REDIRECTS: u32 = 10;
+/// For one line of a request, in bytes. Most servers refuse longer ones.
+const MAX_LINE: usize = 8 << 10;
 /// How long to remember where a server is.
 const ADDRESS_LIFETIME: Duration = Duration::from_secs(60);
 /// Ports of services that must not be confused by a web request.
@@ -58,6 +67,8 @@ const PACKINGS: [&str; 7] = ["br", "zstd", "deflate", "compress", "gzip", "dcb",
 
 const NEEDS_LOCAL: &str = "this address is on this computer or its network, which needs --local";
 const NOT_FOR_PAGES: &str = "pages from elsewhere cannot use this computer or its network";
+const NEEDS_NO_PROXY: &str =
+    "this server is on this computer or its network; to go there, put its name in NO_PROXY";
 
 /// Why something could not be loaded, in words for the user.
 #[derive(Debug)]
@@ -105,13 +116,31 @@ impl From<ureq::Error> for Error {
             ureq::Error::HostNotFound => "the server was not found".into(),
             ureq::Error::BodyExceedsLimit(_) => "the file is too large".into(),
             ureq::Error::Timeout(_) => return Self::too_slow(),
+            // What is known about a proxy.
+            ureq::Error::Other(error) => match error.downcast::<Self>() {
+                Ok(error) => return *error,
+                Err(error) => error.to_string(),
+            },
             error => error.to_string(),
         })
     }
 }
 
+impl From<http::Error> for Error {
+    fn from(error: http::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
 fn refuse<T>(reason: &str) -> Result<T, Error> {
     Err(Error(reason.into()))
+}
+
+/// A form as it is sent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Submission {
+    pub content_type: String,
+    pub body: Vec<u8>,
 }
 
 /// What a file is for, which decides how to ask for it and how large it can be.
@@ -158,6 +187,19 @@ pub struct Origin {
     pub is_local: bool,
 }
 
+/// How to ask for a document.
+#[derive(Clone, Debug, Default)]
+pub enum Ask {
+    #[default]
+    Get,
+    /// By sending a form. This is never repeated, because that could order something
+    /// twice.
+    Post(Arc<Submission>),
+    /// What a form was answered with before, only from what the tab kept. The number is
+    /// the [`fingerprint`] of that answer, because many can have the same address.
+    Answer(u64),
+}
+
 #[derive(Debug)]
 pub struct Response {
     /// Where it was found in the end.
@@ -169,6 +211,9 @@ pub struct Response {
     pub content_type: String,
     pub charset: Option<String>,
     pub body: Vec<u8>,
+    /// Whether this is what the server said to a form, without leading elsewhere. So
+    /// the address alone is not enough to get it again; see [`Ask::Answer`].
+    pub is_answer: bool,
 }
 
 /// What a [`Client`] can get. A person at a window can go anywhere, but programs
@@ -182,18 +227,77 @@ pub struct Reach {
 }
 
 pub struct Client {
+    user_agent: String,
     /// Only connects to addresses on the internet.
     public: Agent,
     /// Only connects to addresses of this computer and its network. Which of the
     /// two got an answer is what tells where it is from: names can change their
     /// addresses, and connections are used again.
     local: Agent,
+    /// What to use instead of both for everything that is not nearby.
+    proxied: Option<Proxied>,
     addresses: Addresses,
+    /// Finds the address of this computer that it would use to reach another one.
+    route: fn(IpAddr) -> Option<IpAddr>,
     cache: Option<Cache>,
+    /// Whether the cache belongs to a tab.
+    is_tab: bool,
+    /// Whether to use what the tab has as it is.
+    is_resuming: bool,
+    /// Whether the tab had the document, while resuming.
+    has_document: AtomicBool,
+    /// Whether to ask for the document again even if the one that is there is fresh.
+    is_reloading: bool,
+    cookies: Option<Arc<Cookies>>,
     reach: Reach,
     /// On top of what [`Kind`] says.
     max_size: u64,
     max_time: Duration,
+}
+
+/// The agents that only connect to proxies.
+struct Proxied {
+    proxies: Proxies,
+    /// For encrypted addresses.
+    https: (Server, Agent),
+    /// For others.
+    http: (Server, Agent),
+}
+
+/// How to get to a server.
+enum Way<'a> {
+    /// On the internet or nearby: only the answer tells.
+    Direct,
+    /// It can only be nearby, where no proxy should look for it.
+    Nearby,
+    Proxy(&'a Server, &'a Agent),
+}
+
+/// One request on the way to what was asked for.
+struct Step<'a> {
+    url: &'a Url,
+    kind: Kind,
+    page: Option<&'a Origin>,
+    /// What is sent, or none to only ask.
+    form: Option<&'a Submission>,
+    /// Whether anything of it was.
+    has_started: Cell<bool>,
+    /// What to use if the server says that it is still right.
+    cached: Option<Entry>,
+    /// Whether it can be nearby.
+    trusted: bool,
+    /// Whether nobody but this site and the person had a part in it.
+    is_same_site: bool,
+    is_redirected: bool,
+    deadline: Instant,
+}
+
+/// What a server said, now or before.
+struct Answer {
+    status: u16,
+    is_local: bool,
+    headers: Headers,
+    body: Vec<u8>,
 }
 
 impl Client {
@@ -207,13 +311,22 @@ impl Client {
                 route,
                 system: DefaultResolver::default(),
             };
-            Agent::with_parts(config(user_agent), DefaultConnector::new(), resolver)
+            let config = config(user_agent, RootCerts::PlatformVerifier, None);
+            Agent::with_parts(config, DefaultConnector::new(), resolver)
         };
         Self {
+            user_agent: user_agent.into(),
             public: agent(false),
             local: agent(true),
+            proxied: None,
             addresses,
+            route,
             cache,
+            is_tab: false,
+            is_resuming: false,
+            has_document: AtomicBool::new(false),
+            is_reloading: false,
+            cookies: None,
             reach: Reach {
                 local: true,
                 sites: Vec::new(),
@@ -233,6 +346,115 @@ impl Client {
         }
     }
 
+    /// For a tab: keeps everything in `cache`, also what other caches must not,
+    /// because the next command has to see the same page. It cannot be a cache that
+    /// is also used for something else.
+    pub fn for_tab(user_agent: &str, cache: Cache, reach: Reach) -> Self {
+        Self {
+            is_tab: true,
+            ..Self::for_reading(user_agent, Some(cache.for_tab()), reach)
+        }
+    }
+
+    /// Uses what the tab has without asking the server, where there is something.
+    pub fn resuming(self) -> Self {
+        Self {
+            is_resuming: true,
+            ..self
+        }
+    }
+
+    /// Asks the server whether the document has changed, whatever the tab has.
+    pub fn reloading(self) -> Self {
+        Self {
+            is_reloading: true,
+            ..self
+        }
+    }
+
+    /// Sends and keeps cookies, but only for documents.
+    pub fn with_cookies(self, cookies: Arc<Cookies>) -> Self {
+        Self {
+            cookies: Some(cookies),
+            ..self
+        }
+    }
+
+    /// Goes through `proxies` to everything but what is nearby, and what they have as
+    /// exceptions. If that does not work, nothing goes directly instead.
+    ///
+    /// The client should not have a cache that is also used without these proxies:
+    /// what is in there, and is not asked for, tells websites that it is the same
+    /// person.
+    pub fn with_proxies(self, proxies: &Proxies) -> Result<Self, String> {
+        if proxies.is_empty() {
+            return Ok(self);
+        }
+        // The verifiers of Windows and macOS can ask others about a certificate, and do
+        // not know about the proxy. So only their lists are used.
+        let roots = rustls_native_certs::load_native_certs().certs;
+        if roots.is_empty() {
+            return Err("this computer has no certificates to check websites with".into());
+        }
+        let roots = roots
+            .iter()
+            .map(|root| Certificate::from_der(root).to_owned());
+        let roots = RootCerts::from(roots.collect::<Vec<_>>());
+        Ok(self.through(
+            proxies,
+            roots,
+            DefaultConnector::new,
+            DefaultResolver::default,
+        ))
+    }
+
+    /// `connector` is what opens connections, and `system` what looks up names.
+    fn through<C, R>(
+        self,
+        proxies: &Proxies,
+        roots: RootCerts,
+        connector: impl Fn() -> C,
+        system: impl Fn() -> R,
+    ) -> Self
+    where
+        C: Connector<(), Out = Box<dyn Transport>>,
+        R: Resolver,
+    {
+        let names = |is_local| CachingResolver {
+            addresses: self.addresses.clone(),
+            is_local,
+            route: self.route,
+            system: system(),
+        };
+        let agent = |server: &Server| {
+            let connector = ProxyConnector {
+                server: server.clone(),
+                inner: connector(),
+            };
+            let resolver = ProxyResolver {
+                server: server.clone(),
+                system: system(),
+                names: names(false),
+            };
+            let config = config(&self.user_agent, roots.clone(), Some(server));
+            let agent = Agent::with_parts(config, connector, resolver);
+            (server.clone(), agent)
+        };
+        let proxied = proxies.servers().map(|(https, http)| Proxied {
+            proxies: proxies.clone(),
+            https: agent(https),
+            http: agent(http),
+        });
+        // Certificates of servers nearby must not make the system ask others either.
+        let config = config(&self.user_agent, roots.clone(), None);
+        let local = Agent::with_parts(config, connector(), names(true));
+        Self {
+            proxied,
+            local,
+            ..self
+        }
+    }
+
     /// Loads `url` for a page, or as a page of its own if `page` is `None`.
     /// Anything that was kept is used without checking if `reuse` is set.
     pub fn fetch(
@@ -242,19 +464,69 @@ impl Client {
         page: Option<&Origin>,
         reuse: bool,
     ) -> Result<Response, Error> {
+        self.fetch_any(url, kind, &Ask::Get, page, reuse)
+    }
+
+    /// Loads a document that `page` leads to, or that a person asked for.
+    pub fn fetch_document(
+        &self,
+        url: &Url,
+        ask: &Ask,
+        page: Option<&Origin>,
+    ) -> Result<Response, Error> {
+        self.fetch_any(url, Kind::Document, ask, page, false)
+    }
+
+    fn fetch_any(
+        &self,
+        url: &Url,
+        kind: Kind,
+        ask: &Ask,
+        page: Option<&Origin>,
+        reuse: bool,
+    ) -> Result<Response, Error> {
         let url = self.permitted(url.clone(), kind, page)?;
-        match url.scheme() {
-            "file" => read_file(url, self.max_size(kind)),
-            "data" => decode_data_url(url),
-            _ => {
-                let deadline = Instant::now() + kind.max_time().min(self.max_time);
-                self.fetch_web(url, kind, page, reuse, deadline)
+        match (url.scheme(), ask) {
+            ("http" | "https", &Ask::Answer(fingerprint)) => {
+                self.kept_answer(url, fingerprint, page)
             }
+            ("http" | "https", _) => {
+                let deadline = Instant::now() + kind.max_time().min(self.max_time);
+                self.fetch_web(url, kind, ask, page, reuse, deadline)
+            }
+            (_, Ask::Post(_) | Ask::Answer(_)) => refuse("forms can only be sent to servers"),
+            ("file", Ask::Get) => read_file(url, self.max_size(kind)),
+            _ => decode_data_url(url),
         }
+    }
+
+    /// Finds what a form was answered with before.
+    fn kept_answer(
+        &self,
+        url: Url,
+        fingerprint: u64,
+        page: Option<&Origin>,
+    ) -> Result<Response, Error> {
+        let gone = || Error("the answer to this form is gone; send the form again".into());
+        let trusted = self.trusts(page);
+        let cache = self.cache.as_ref().filter(|_| self.is_tab);
+        let entry = cache.and_then(|cache| cache.get(&answer_key(&url, fingerprint)));
+        let entry = entry.filter(|entry| trusted || !entry.is_local);
+        let answer = entry.and_then(|entry| Answer::kept(entry).ok());
+        self.has_document.store(answer.is_some(), Relaxed);
+        answer
+            .ok_or_else(gone)?
+            .into_response(url, Kind::Document, true)
     }
 
     fn max_size(&self, kind: Kind) -> u64 {
         kind.max_size().min(self.max_size)
+    }
+
+    /// Whether something that `page` leads to can be nearby. The user can go anywhere,
+    /// but a page can only point into the local network if that is where it comes from.
+    fn trusts(&self, page: Option<&Origin>) -> bool {
+        self.reach.local && page.is_none_or(|page| page.is_local)
     }
 
     /// Checks whether `url` is within reach, and whether `page` can load it. This
@@ -272,137 +544,441 @@ impl Client {
         if kind == Kind::Document && !sites.is_empty() && !sites.iter().any(|site| site == host) {
             return refuse("this is not on a server that --site allows");
         }
-        permitted(url, kind, page)
+        // This can change the scheme, and so the proxy.
+        let url = permitted(url, kind, page)?;
+        let host = url.host_str().unwrap_or_default();
+        // Only Tor knows these. Asking anybody else would just tell them about it.
+        if host.trim_end_matches('.').ends_with(".onion")
+            && !matches!(self.way(&url), Way::Proxy(server, _) if !server.proxy().resolve_target())
+        {
+            return refuse("names with .onion need a proxy for Tor: socks5h://127.0.0.1:9050");
+        }
+        Ok(url)
+    }
+
+    fn way(&self, url: &Url) -> Way<'_> {
+        let proxied = self.proxied.as_ref();
+        let Some(proxied) = proxied.filter(|proxied| !proxied.proxies.is_exception(url)) else {
+            return Way::Direct;
+        };
+        let is_nearby = match url.host() {
+            Some(Host::Domain(name)) => is_nearby(name),
+            Some(Host::Ipv4(address)) => is_around(address.into(), self.route),
+            Some(Host::Ipv6(address)) => is_around(address.into(), self.route),
+            None => true,
+        };
+        if is_nearby {
+            return Way::Nearby;
+        }
+        let (server, agent) = match url.scheme() {
+            "https" => &proxied.https,
+            _ => &proxied.http,
+        };
+        Way::Proxy(server, agent)
     }
 
     fn fetch_web(
         &self,
         mut url: Url,
         kind: Kind,
+        ask: &Ask,
         page: Option<&Origin>,
         reuse: bool,
         deadline: Instant,
     ) -> Result<Response, Error> {
-        // The user can go anywhere, but a page can only point into the local
-        // network if that is where it comes from.
-        let mut trusted = self.reach.local && page.is_none_or(|page| page.is_local);
+        let mut trusted = self.trusts(page);
         let started_secure = url.scheme() == "https";
         let mut is_redirected = false;
+        let mut fragment = None;
+        let mut is_same_site = page.is_none_or(|page| cookies::is_same_site(&page.url, &url));
+        // What is sent, until a server says to go on without it.
+        let mut form = match ask {
+            Ask::Post(form) => Some(&**form),
+            Ask::Get | Ask::Answer(_) => None,
+        };
+        // It may have changed the pages that follow.
+        let was_sent = form.is_some();
+        let reuse = (reuse || self.is_resuming) && !was_sent;
+        // What is only for somebody who is logged in must not be found by others.
+        let has_cookies = kind == Kind::Document && self.cookies.is_some();
+        let cache = self.cache.as_ref();
+        let cache = cache.filter(|_| self.is_tab || !has_cookies);
+
         for _ in 0..=MAX_REDIRECTS {
-            let site = page.map_or(&url, |page| &page.url);
-            let site = site.host_str().unwrap_or_default();
-            // What a person looked at must not show when something else reads.
-            let reader = if self.reach.local { "" } else { "public " };
-            let key = format!("{reader}{kind:?} {site} {url}");
-            let cached = self.cache.as_ref().and_then(|cache| cache.get(&key));
+            let key = self.key(&url, kind, page);
+            let cached = cache.filter(|_| form.is_none());
+            let cached = cached.and_then(|cache| cache.get(&key));
             // What is out of reach must not be found in the cache either.
             let mut cached = cached.filter(|entry| trusted || !entry.is_local);
-            if let Some(entry) = cached.take_if(|entry| reuse || entry.is_fresh()) {
-                let (headers, is_local) = (entry.headers.clone(), entry.is_local);
-                if let Ok(body) = entry.read() {
-                    return Ok(response(url, 200, is_local, &headers, body));
-                }
-            }
-
-            let ask = |agent: &Agent, is_local| {
-                let mut request = agent
-                    .get(url.as_str())
-                    .header(header::ACCEPT, kind.accept())
-                    .config()
-                    .timeout_global(Some(deadline.saturating_duration_since(Instant::now())))
-                    .build();
-                if let Some(entry) = cached.as_ref().filter(|entry| entry.is_local == is_local) {
-                    for (condition, validator) in [
-                        (header::IF_NONE_MATCH, "etag"),
-                        (header::IF_MODIFIED_SINCE, "last-modified"),
-                    ] {
-                        if let Some(validator) = entry.headers.get(validator) {
-                            request = request.header(condition, validator);
-                        }
+            let usable = cached.take_if(|entry| {
+                let may_differ = has_cookies && entry.headers.depends_on_cookies();
+                let is_wanted = !(self.is_reloading && kind == Kind::Document);
+                let is_fresh = is_wanted && entry.is_for_later() && entry.is_fresh();
+                reuse || (is_fresh && !was_sent && !may_differ)
+            });
+            let usable = usable.and_then(|entry| Answer::kept(entry).ok());
+            if self.is_resuming {
+                match kind {
+                    Kind::Document => self.has_document.store(usable.is_some(), Relaxed),
+                    // There was no answer when the page was opened, and waiting for one
+                    // again each time somebody types something would take long.
+                    Kind::Stylesheet if usable.is_none() && self.has_document.load(Relaxed) => {
+                        return refuse("this file did not arrive when the page was opened");
                     }
+                    _ => {}
                 }
-                request.call()
+            }
+            let answer = match usable {
+                Some(answer) => answer,
+                None => {
+                    let answer = self.ask(Step {
+                        url: &url,
+                        kind,
+                        page,
+                        form,
+                        has_started: Cell::new(false),
+                        cached: cached.filter(Entry::is_for_later),
+                        trusted,
+                        is_same_site,
+                        is_redirected,
+                        deadline,
+                    })?;
+                    if let Some(cache) = cache {
+                        self.keep(cache, &url, &key, kind, form.is_some(), &answer);
+                    }
+                    answer
+                }
             };
-            let (mut answer, is_local) = match ask(&self.public, false) {
-                // It has no address on the internet, or does not listen there.
-                Err(error) if trusted && is_out_of_reach(&error) => match ask(&self.local, true) {
-                    Err(ureq::Error::HostNotFound) => return Err(error.into()),
-                    answer => (answer?, true),
-                },
-                Err(ureq::Error::HostNotFound) if !trusted && self.addresses.has(&url) => {
-                    let reason = match self.reach.local {
-                        true => NOT_FOR_PAGES,
-                        false => NEEDS_LOCAL,
-                    };
-                    return match is_redirected {
-                        true => Err(Error(reason.into()).about(&url)),
-                        false => refuse(reason),
-                    };
-                }
-                answer => (answer?, false),
+
+            let Some(location) = answer.location() else {
+                let mut response = answer.into_response(url, kind, form.is_some())?;
+                response.url.set_fragment(fragment.as_deref());
+                return Ok(response);
             };
-            // A local server must not vouch for the page of a website.
-            let cached = cached.filter(|entry| entry.is_local == is_local);
-
-            let headers = Headers::new(|name| header_value(answer.headers().get_all(name), name));
-            let status = answer.status().as_u16();
-            if status == 304
-                && let Some(entry) = cached
-            {
-                let mut updated = entry.headers.clone();
-                updated.update(headers);
-                let body = entry.read()?;
-                self.store(&key, kind, is_local, &updated, &body);
-                return Ok(response(url, 200, is_local, &updated, body));
+            let Ok(next) = url.join(location) else {
+                return refuse("the server points to an address that makes no sense");
+            };
+            if !matches!(next.scheme(), "http" | "https") {
+                return refuse("the server points to something that is not on the web");
             }
-            if matches!(status, 301 | 302 | 303 | 307 | 308)
-                && let Some(location) = answer.headers().get(header::LOCATION)
-            {
-                let Ok(next) = url.join(&percent_encode(location.as_bytes())) else {
-                    return refuse("the server points to an address that makes no sense");
-                };
-                if !matches!(next.scheme(), "http" | "https") {
-                    return refuse("the server points to something that is not on the web");
+            trusted = answer.is_local;
+            // Which part of the page it is about.
+            fragment = next.fragment().map(str::to_owned).or(fragment);
+            let permitted = self.permitted(next.clone(), kind, page);
+            let next = permitted.map_err(|error| error.about(&next))?;
+            if started_secure && next.scheme() != "https" {
+                return refuse("the server points to an address without encryption");
+            }
+            if matches!(answer.status, 307 | 308) {
+                // Who fills in a form only knows about the first server.
+                if form.is_some() && !is_same_server(&url, &next) {
+                    let reason = "the form would be sent to another server than it was made for";
+                    return Err(Error(reason.into()).about(&next));
                 }
-                trusted = is_local;
-                let permitted = self.permitted(next.clone(), kind, page);
-                url = permitted.map_err(|error| error.about(&next))?;
-                is_redirected = true;
-                if started_secure && url.scheme() != "https" {
-                    return refuse("the server points to an address without encryption");
-                }
-                continue;
+            } else {
+                form = None;
             }
-
-            let packing = answer.headers().get(header::CONTENT_ENCODING);
-            let packing = packing.and_then(|packing| packing.to_str().ok());
-            if packing.is_some_and(|packing| {
-                let packing = packing.to_ascii_lowercase();
-                let mut steps = packing.split(',').map(str::trim);
-                steps.any(|step| PACKINGS.contains(&step.trim_start_matches("x-")))
-            }) {
-                return refuse("the server packs the file in a way that batbut does not know");
-            }
-            let body = read_body(answer.body_mut(), self.max_size(kind))?;
-            if status == 200 {
-                self.store(&key, kind, is_local, &headers, &body);
-            } else if kind != Kind::Document || body.is_empty() {
-                return Err(Error(format!("the server answers with status {status}")));
-            }
-            return Ok(response(url, status, is_local, &headers, body));
+            is_same_site &= cookies::is_same_site(&url, &next);
+            is_redirected = true;
+            url = next;
         }
         refuse("the server keeps pointing to other addresses")
     }
 
-    /// Pages of local servers are not kept. They can use the network they are
-    /// shown in, and the cache may have them from another one, such as a café.
-    fn store(&self, key: &str, kind: Kind, is_local: bool, headers: &Headers, body: &[u8]) {
-        if let Some(cache) = &self.cache
-            && !(is_local && kind == Kind::Document)
-        {
-            cache.put(key, is_local, headers, body);
+    /// Under which name the cache has something.
+    fn key(&self, url: &Url, kind: Kind, page: Option<&Origin>) -> String {
+        if self.is_tab {
+            return format!("{kind:?} {url}");
+        }
+        let site = page.map_or(url, |page| &page.url);
+        let site = site.host_str().unwrap_or_default();
+        // What a person looked at must not show when something else reads.
+        let reader = if self.reach.local { "" } else { "public " };
+        format!("{reader}{kind:?} {site} {url}")
+    }
+
+    fn keep(
+        &self,
+        cache: &Cache,
+        url: &Url,
+        key: &str,
+        kind: Kind,
+        was_sent: bool,
+        answer: &Answer,
+    ) {
+        let Answer {
+            status,
+            is_local,
+            headers,
+            body,
+        } = answer;
+        if was_sent {
+            cache.expire(key);
+            // One that leads elsewhere is not what a person gets to see.
+            if self.is_tab && answer.location().is_none() {
+                let key = answer_key(url, fingerprint(body));
+                cache.put(&key, *status, *is_local, headers, body);
+            }
+        } else if self.is_tab || (*status == 200 && !(*is_local && kind == Kind::Document)) {
+            // Pages of local servers are only kept for the tab. They can use the network
+            // they are shown in, and the cache may have them from another one, such as a
+            // café.
+            cache.put(key, *status, *is_local, headers, body);
         }
     }
+
+    /// Asks the server, or sends it the form.
+    fn ask(&self, mut step: Step) -> Result<Answer, Error> {
+        let (url, kind) = (step.url, step.kind);
+        if url.as_str().len() + 32 > MAX_LINE {
+            return refuse("this address is too long");
+        }
+        let cookies = self.cookies.as_ref().filter(|_| kind == Kind::Document);
+        let cookie = cookies.and_then(|cookies| {
+            let is_post = step.form.is_some();
+            let cookie = cookies.header(url, step.is_same_site, is_post)?;
+            HeaderValue::from_bytes(cookie.as_bytes()).ok()
+        });
+        let send = |agent, is_local| step.send(agent, is_local, cookie.as_ref());
+        let (mut answer, is_local) = match self.way(url) {
+            Way::Proxy(server, agent) => match send(agent, false) {
+                Err(ureq::Error::HostNotFound) if self.addresses.has(url) => {
+                    let is_here = step.trusted;
+                    let reason = if is_here {
+                        NEEDS_NO_PROXY
+                    } else {
+                        self.needed()
+                    };
+                    return Err(step.refused(reason));
+                }
+                // This is not from the website.
+                Ok(answer) if answer.status() == 407 && server.forwards(url) => {
+                    return Err(Error(server.refusal()));
+                }
+                answer => (answer?, false),
+            },
+            Way::Nearby if step.trusted => (send(&self.local, true)?, true),
+            Way::Nearby => return Err(step.refused(self.needed())),
+            Way::Direct => match send(&self.public, false) {
+                // It has no address on the internet, or does not listen there.
+                Err(error)
+                    if step.trusted && is_out_of_reach(&error) && !step.may_be_sent(&error) =>
+                {
+                    match send(&self.local, true) {
+                        Err(ureq::Error::HostNotFound) => return Err(error.into()),
+                        answer => (answer?, true),
+                    }
+                }
+                Err(ureq::Error::HostNotFound) if !step.trusted && self.addresses.has(url) => {
+                    return Err(step.refused(self.needed()));
+                }
+                answer => (answer?, false),
+            },
+        };
+        if let Some(cookies) = cookies {
+            let lines = answer.headers().get_all(header::SET_COOKIE).iter();
+            cookies.store(
+                url,
+                lines.filter_map(|line| str::from_utf8(line.as_bytes()).ok()),
+            );
+        }
+
+        let status = answer.status().as_u16();
+        let headers = Headers::new(|name| header_value(answer.headers().get_all(name), name));
+        // A local server must not vouch for the page of a website.
+        let cached = step.cached.take_if(|entry| entry.is_local == is_local);
+        if status == 304
+            && let Some(entry) = cached
+        {
+            let mut updated = Answer::kept(entry)?;
+            updated.headers.update(headers);
+            return Ok(updated);
+        }
+        let mut kept = Answer {
+            status,
+            is_local,
+            headers,
+            body: Vec::new(),
+        };
+        if kept.location().is_some() {
+            return Ok(kept);
+        }
+        let packing = answer.headers().get(header::CONTENT_ENCODING);
+        let packing = packing.and_then(|packing| packing.to_str().ok());
+        if packing.is_some_and(|packing| {
+            let packing = packing.to_ascii_lowercase();
+            let mut steps = packing.split(',').map(str::trim);
+            steps.any(|step| PACKINGS.contains(&step.trim_start_matches("x-")))
+        }) {
+            return refuse("the server packs the file in a way that batbut does not know");
+        }
+        kept.body = read_body(answer.body_mut(), self.max_size(kind))?;
+        Ok(kept)
+    }
+
+    /// Why something nearby is out of reach.
+    fn needed(&self) -> &'static str {
+        match self.reach.local {
+            true => NOT_FOR_PAGES,
+            false => NEEDS_LOCAL,
+        }
+    }
+}
+
+impl Step<'_> {
+    fn send(
+        &self,
+        agent: &Agent,
+        is_local: bool,
+        cookie: Option<&HeaderValue>,
+    ) -> Result<http::Response<Body>, ureq::Error> {
+        let mut request = Request::builder()
+            .uri(self.url.as_str())
+            .header(header::ACCEPT, self.kind.accept());
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let cached = self.cached.as_ref();
+        if let Some(entry) = cached.filter(|entry| entry.is_local == is_local) {
+            for (condition, validator) in [
+                (header::IF_NONE_MATCH, "etag"),
+                (header::IF_MODIFIED_SINCE, "last-modified"),
+            ] {
+                let validator = entry.headers.get(validator);
+                // A tab also keeps those that are too long to be sent.
+                if let Some(validator) = validator.filter(|one| one.len() + 32 <= MAX_LINE) {
+                    request = request.header(condition, validator);
+                }
+            }
+        }
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        let Some(Submission { content_type, body }) = self.form else {
+            let request = request.body(())?;
+            let request = agent.configure_request(request);
+            return agent.run(request.timeout_global(Some(left)).build());
+        };
+
+        // Without this, many servers refuse forms, because they cannot know which site
+        // they come from.
+        if let Some(page) = self.page {
+            request = request.header(header::ORIGIN, page.url.origin().ascii_serialization());
+        }
+        let mut body = Outgoing {
+            rest: body,
+            has_started: &self.has_started,
+        };
+        let request = request
+            .method(Method::POST)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CONTENT_LENGTH, body.rest.len())
+            .body(SendBody::from_reader(&mut body))?;
+        let request = agent
+            .configure_request(request)
+            .timeout_global(Some(left))
+            // A connection that was kept may be closed by now. Then nobody could tell
+            // whether the form arrived.
+            .max_idle_age(Duration::ZERO)
+            .build();
+        agent.run(request)
+    }
+
+    /// Whether the server may have got the form, so that it cannot be sent again.
+    fn may_be_sent(&self, error: &ureq::Error) -> bool {
+        // An empty one is complete without its body, and then these are only certain to
+        // be from before there was a connection.
+        let is_unsent = match error {
+            ureq::Error::HostNotFound | ureq::Error::Timeout(Timeout::Connect) => true,
+            ureq::Error::Io(error) => error.kind() == io::ErrorKind::ConnectionRefused,
+            _ => false,
+        };
+        let is_empty = self.form.is_some_and(|form| form.body.is_empty());
+        self.has_started.get() || (is_empty && !is_unsent)
+    }
+
+    fn refused(&self, reason: &str) -> Error {
+        let error = Error(reason.into());
+        match self.is_redirected {
+            true => error.about(self.url),
+            false => error,
+        }
+    }
+}
+
+/// What a form sends. It notices when somebody may have got a part of it.
+struct Outgoing<'a> {
+    rest: &'a [u8],
+    has_started: &'a Cell<bool>,
+}
+
+impl Read for Outgoing<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.has_started.set(true);
+        self.rest.read(buffer)
+    }
+}
+
+impl Answer {
+    fn kept(entry: Entry) -> io::Result<Self> {
+        Ok(Self {
+            status: entry.status,
+            is_local: entry.is_local,
+            headers: entry.headers.clone(),
+            body: entry.read()?,
+        })
+    }
+
+    /// Where to go on, if the server says so.
+    fn location(&self) -> Option<&str> {
+        let is_elsewhere = matches!(self.status, 301 | 302 | 303 | 307 | 308);
+        self.headers.get("location").filter(|_| is_elsewhere)
+    }
+
+    fn into_response(self, url: Url, kind: Kind, is_answer: bool) -> Result<Response, Error> {
+        let Self {
+            status,
+            is_local,
+            headers,
+            body,
+        } = self;
+        // Pages can explain what is wrong, but nothing else can.
+        if status != 200 && (kind != Kind::Document || body.is_empty()) {
+            return Err(Error(format!("the server answers with status {status}")));
+        }
+        let content_type = headers.get("content-type").unwrap_or("");
+        let (content_type, charset) = parse_content_type(content_type);
+        Ok(Response {
+            url,
+            status,
+            is_local,
+            content_type,
+            charset,
+            body,
+            is_answer,
+        })
+    }
+}
+
+/// Under which name a tab has the answer to a form, apart from the page at the same
+/// address and from other answers.
+fn answer_key(url: &Url, fingerprint: u64) -> String {
+    format!("Answer {fingerprint} {url}")
+}
+
+/// Tells documents from each other.
+pub fn fingerprint(body: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    body.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether two addresses lead to the same server, or at least to the one for
+/// encrypted connections next to it.
+fn is_same_server(from: &Url, to: &Url) -> bool {
+    let is_upgrade = from.scheme() == "http" && to.scheme() == "https";
+    let has_usual_ports = from.port().is_none() && to.port().is_none();
+    from.host() == to.host()
+        && (from.port_or_known_default() == to.port_or_known_default()
+            || (is_upgrade && has_usual_ports))
 }
 
 /// Whether nothing answers at any address of a server.
@@ -420,24 +996,15 @@ fn is_out_of_reach(error: &ureq::Error) -> bool {
     }
 }
 
-fn response(url: Url, status: u16, is_local: bool, headers: &Headers, body: Vec<u8>) -> Response {
-    let (content_type, charset) = parse_content_type(headers.get("content-type").unwrap_or(""));
-    Response {
-        url,
-        status,
-        is_local,
-        content_type,
-        charset,
-        body,
-    }
-}
-
 /// The value of a header. Several lines with a list mean the same as one.
 fn header_value<'a>(
     lines: impl IntoIterator<Item = &'a HeaderValue>,
     name: &str,
 ) -> Option<String> {
     let mut lines = lines.into_iter();
+    if name == "location" {
+        return Some(percent_encode(lines.next()?.as_bytes()));
+    }
     if !matches!(name, "cache-control" | "vary") {
         return Some(lines.next()?.to_str().ok()?.to_owned());
     }
@@ -453,25 +1020,28 @@ fn crypto() -> CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
 }
 
-fn config(user_agent: &str) -> Config {
+/// For an agent that goes through `server`, if there is one.
+fn config(user_agent: &str, roots: RootCerts, server: Option<&Server>) -> Config {
     let tls = TlsConfig::builder()
-        .root_certs(RootCerts::PlatformVerifier)
+        .root_certs(roots)
         .unversioned_rustls_crypto_provider(Arc::new(crypto()))
         .build();
     let seconds = |seconds| Some(Duration::from_secs(seconds));
+    // Tor first has to find a way through its network.
+    let (to_connect, to_read) = if server.is_some() { (30, 30) } else { (10, 15) };
     Agent::config_builder()
         .tls_config(tls)
         .user_agent(user_agent)
         .http_status_as_error(false)
         // Every step has to be checked first.
         .max_redirects(0)
-        .proxy(None)
-        .timeout_connect(seconds(10))
-        .timeout_per_read(seconds(15))
+        .proxy(server.map(|server| server.proxy().clone()))
+        .timeout_connect(seconds(to_connect))
+        .timeout_per_read(seconds(to_read))
         // Each connection has two of each, and keeps them while it waits for
         // more work. The default is half a megabyte together.
         .input_buffer_size(32 << 10)
-        .output_buffer_size(8 << 10)
+        .output_buffer_size(MAX_LINE)
         .max_response_header_size(32 << 10)
         .max_idle_connections(4)
         .max_idle_connections_per_host(2)
@@ -553,6 +1123,7 @@ fn read_file(url: Url, max_size: u64) -> Result<Response, Error> {
         content_type: content_type.into(),
         charset: None,
         body,
+        is_answer: false,
     })
 }
 
@@ -575,6 +1146,7 @@ fn decode_data_url(url: Url) -> Result<Response, Error> {
         content_type,
         charset,
         body,
+        is_answer: false,
     })
 }
 
@@ -592,7 +1164,7 @@ fn percent_encode(bytes: &[u8]) -> String {
     encoded
 }
 
-fn percent_decode(text: &str) -> Vec<u8> {
+pub(crate) fn percent_decode(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let digit = |index: usize| Some(char::from(*bytes.get(index)?).to_digit(16)? as u8);
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -708,10 +1280,7 @@ impl<R: Resolver> Resolver for CachingResolver<R> {
         };
         let mut addresses = self.empty();
         for address in &all[..] {
-            let ip = address.ip();
-            let is_local =
-                !is_public(ip) || (self.route)(ip).is_some_and(|own| is_neighbor(ip, own));
-            if is_local == self.is_local {
+            if is_around(address.ip(), self.route) == self.is_local {
                 addresses.push(*address);
             }
         }
@@ -725,9 +1294,91 @@ impl<R: Resolver> Resolver for CachingResolver<R> {
     }
 }
 
+/// Looks up names for an agent that goes through a proxy.
+#[derive(Debug)]
+struct ProxyResolver<R> {
+    server: Server,
+    /// For the proxy itself, which can be anywhere, also on this computer.
+    system: R,
+    /// For websites, if the proxy only takes addresses. Those nearby are left out.
+    names: CachingResolver<R>,
+}
+
+impl<R: Resolver> Resolver for ProxyResolver<R> {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let proxy = self.server.proxy();
+        if uri == proxy.uri() {
+            return self.system.resolve(uri, config, timeout);
+        }
+        // Everything else would tell others where we go.
+        if !proxy.resolve_target() {
+            return Err(ureq::Error::ConnectionFailed);
+        }
+        let found = self.names.resolve(uri, config, timeout)?;
+        let only_old = proxy.protocol() == ProxyProtocol::Socks4;
+        // Only the first one is tried, and not every proxy can use IPv6.
+        let mut addresses = self.empty();
+        for is_old in [true, false] {
+            let wanted = found.iter().filter(|one| one.is_ipv4() == is_old);
+            for address in wanted.filter(|_| is_old || !only_old) {
+                addresses.push(*address);
+            }
+        }
+        if addresses.is_empty() {
+            let reason = format!("this server has no address that {} can use", self.server);
+            return Err(ureq::Error::Other(Box::new(Error(reason))));
+        }
+        Ok(addresses)
+    }
+}
+
+/// Only connects to a proxy, and explains what goes wrong with it.
+#[derive(Debug)]
+struct ProxyConnector<C> {
+    server: Server,
+    inner: C,
+}
+
+impl<C: Connector<(), Out = Box<dyn Transport>>> Connector for ProxyConnector<C> {
+    type Out = Box<dyn Transport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        // A tunnel starts with a connection to the proxy alone, which has no proxy.
+        // Nothing else can be without one, even if the library gets that wrong.
+        let is_first_step = details.config.proxy().is_none();
+        if is_first_step && details.uri != self.server.proxy().uri() {
+            return Err(ureq::Error::ConnectionFailed);
+        }
+        let result = self.inner.connect(details, chained);
+        result.map_err(|error| match error {
+            // From the first step, or from looking up a name.
+            ureq::Error::Other(_) => error,
+            _ => match self.server.explain(&error, is_first_step) {
+                Some(reason) => ureq::Error::Other(Box::new(Error(reason))),
+                None => error,
+            },
+        })
+    }
+}
+
+/// Whether an address belongs to this computer or its network. `route` finds the
+/// address of this computer that it would use to reach another one.
+fn is_around(address: IpAddr, route: fn(IpAddr) -> Option<IpAddr>) -> bool {
+    !is_public(address) || route(address).is_some_and(|own| is_neighbor(address, own))
+}
+
 /// Whether a name only means something in a local network.
 fn is_nearby(host: &str) -> bool {
-    let host = host.strip_suffix('.').unwrap_or(host);
+    let host = host.trim_end_matches('.');
     !host.contains('.') || LOCAL_NAMES.iter().any(|end| host.ends_with(end))
 }
 
@@ -809,7 +1460,7 @@ mod tests {
     use std::net::{SocketAddr, TcpListener};
     use std::thread;
 
-    use ureq::unversioned::transport::{ConnectionDetails, Connector, Transport};
+    use ureq::unversioned::transport::{Buffers, LazyBuffers};
 
     use super::*;
     use crate::cache::tests::Folder;
@@ -824,6 +1475,14 @@ mod tests {
     struct Internet {
         names: Arc<Mutex<HashMap<String, Vec<IpAddr>>>>,
         server: SocketAddr,
+        /// The names that were looked up, and the addresses of all connections.
+        log: Log,
+    }
+
+    impl Internet {
+        fn note(&self, what: impl fmt::Display) {
+            self.log.lock().unwrap().push(what.to_string());
+        }
     }
 
     impl Resolver for Internet {
@@ -834,11 +1493,17 @@ mod tests {
             _: NextTimeout,
         ) -> Result<ResolvedSocketAddrs, ureq::Error> {
             let host = uri.host().unwrap();
+            self.note(host);
             let names = self.names.lock().unwrap();
             let addresses = names.get(host).cloned();
             let mut found = self.empty();
+            let usual = if uri.scheme_str() == Some("http") {
+                80
+            } else {
+                443
+            };
             for address in addresses.unwrap_or_else(|| vec![host.parse().unwrap()]) {
-                found.push(SocketAddr::new(address, uri.port_u16().unwrap()));
+                found.push(SocketAddr::new(address, uri.port_u16().unwrap_or(usual)));
             }
             Ok(found)
         }
@@ -852,8 +1517,13 @@ mod tests {
             details: &ConnectionDetails,
             chained: Option<()>,
         ) -> Result<Option<Self::Out>, ureq::Error> {
+            // The library connects to these, or asks for a connection without a proxy.
+            if details.config.proxy().is_some() {
+                return DefaultConnector::new().connect(details, chained);
+            }
             let mut addrs = self.empty();
             let nobody: IpAddr = NOBODY.parse().unwrap();
+            details.addrs.iter().for_each(|one| self.note(one));
             for &address in details.addrs.iter().filter(|one| one.ip() != nobody) {
                 addrs.push(if is_public(address.ip()) {
                     self.server
@@ -950,7 +1620,11 @@ mod tests {
                 _ => answer("Cache-Control: max-age=60\r\nETag: x\r\n", "local"),
             });
             let names = Arc::default();
-            let internet = Internet { names, server };
+            let internet = Internet {
+                names,
+                server,
+                log: Log::default(),
+            };
             let addresses = Addresses::default();
             Self {
                 client: client(&internet, &addresses, cache),
@@ -999,12 +1673,14 @@ mod tests {
                 route: |_| Some(OWN.parse().unwrap()),
                 system: internet.clone(),
             };
-            Agent::with_parts(config("test"), internet.clone(), resolver)
+            let config = config("test", RootCerts::PlatformVerifier, None);
+            Agent::with_parts(config, internet.clone(), resolver)
         };
         Client {
             public: agent(false),
             local: agent(true),
             addresses: addresses.clone(),
+            route: |_| Some(OWN.parse().unwrap()),
             ..Client::new("test", cache)
         }
     }
@@ -1193,6 +1869,84 @@ mod tests {
         assert!(error.contains("refused"), "{error}");
     }
 
+    /// A connection that breaks once something was sent, as if the network were gone.
+    #[derive(Debug)]
+    struct Breaking(LazyBuffers);
+
+    #[derive(Debug)]
+    struct BreakingNetwork;
+
+    impl Transport for Breaking {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.0
+        }
+
+        fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), ureq::Error> {
+            Ok(())
+        }
+
+        fn await_input(&mut self, _: NextTimeout) -> Result<bool, ureq::Error> {
+            Err(io::Error::from(io::ErrorKind::HostUnreachable).into())
+        }
+
+        fn is_open(&mut self) -> bool {
+            false
+        }
+    }
+
+    impl Connector for BreakingNetwork {
+        type Out = Breaking;
+
+        fn connect(
+            &self,
+            _: &ConnectionDetails,
+            _: Option<()>,
+        ) -> Result<Option<Self::Out>, ureq::Error> {
+            Ok(Some(Breaking(LazyBuffers::new(MAX_LINE, MAX_LINE))))
+        }
+    }
+
+    #[test]
+    fn forms_are_not_sent_again_to_another_address() {
+        let form = |body: &str| {
+            Ask::Post(Arc::new(Submission {
+                content_type: "text/plain".into(),
+                body: body.into(),
+            }))
+        };
+        let mut world = World::new(None);
+        world.name("nas.example.test", &[NOBODY, "127.0.0.1"]);
+        let url = world.url("nas.example.test", "/");
+        // It was not sent if nobody listens.
+        for ask in [Ask::Get, form("")] {
+            let page = world.client.fetch_document(&url, &ask, None).unwrap();
+            assert_eq!((&*page.body, page.is_local), (&b"local"[..], true));
+        }
+        let config = config("test", RootCerts::PlatformVerifier, None);
+        world.client.public = Agent::with_parts(config, BreakingNetwork, world.internet.clone());
+        assert!(world.client.fetch_document(&url, &Ask::Get, None).is_ok());
+        world.local_paths.lock().unwrap().clear();
+        for body in ["a=1", ""] {
+            let result = world.client.fetch_document(&url, &form(body), None);
+            assert!(result.is_err());
+            assert!(world.local_paths.lock().unwrap().is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn forms_only_go_on_to_the_same_server() {
+        let is_same = |from: &str, to: &str| is_same_server(&url(from), &url(to));
+        assert!(is_same("https://a.test/", "https://a.test/b"));
+        assert!(is_same("https://a.test/", "https://a.test:443/"));
+        assert!(is_same("http://a.test/", "https://a.test/"));
+        assert!(!is_same("https://a.test/", "https://b.test/"));
+        assert!(!is_same("https://a.test/", "https://b.a.test/"));
+        assert!(!is_same("https://a.test/", "https://a.test:8443/"));
+        assert!(!is_same("https://a.test/", "http://a.test/"));
+        assert!(!is_same("http://a.test:81/", "https://a.test/"));
+        assert!(!is_same("http://a.test/", "https://a.test:8443/"));
+    }
+
     #[test]
     fn programs_stay_out_of_the_local_network() {
         let mut world = World::new(None);
@@ -1299,9 +2053,10 @@ mod tests {
         world.name("site.test", &["1.1.1.1"]);
         let url = world.url("site.test", "/slow?");
         let deadline = Instant::now() + Duration::from_millis(500);
-        let result = world
-            .client
-            .fetch_web(url, Kind::Stylesheet, None, false, deadline);
+        let result =
+            world
+                .client
+                .fetch_web(url, Kind::Stylesheet, &Ask::Get, None, false, deadline);
         let error = result.unwrap_err().to_string();
         assert_eq!(error, "the server takes too long to answer");
     }
@@ -1381,5 +2136,548 @@ mod tests {
         assert_eq!(parse("Text/HTML ; a=b; Charset=\"UTF-8\""), expected);
         assert_eq!(parse("text/html"), ("text/html".into(), String::new()));
         assert_eq!(parse(""), Default::default());
+    }
+
+    /// Proxies that answer everything themselves, as if they were all websites.
+    mod proxies {
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
+        use super::*;
+
+        /// For `site.test` and `proxy.test`. Only these tests trust it, so its key is no
+        /// secret.
+        const CERTIFICATE: &[u8] = include_bytes!("../tests/certificate/certificate.der");
+        const KEY: &[u8] = include_bytes!("../tests/certificate/key.der");
+        const SCHEMES: [&str; 6] = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"];
+
+        trait Stream: Read + Write + Send {}
+        impl<T: Read + Write + Send> Stream for T {}
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mood {
+            Normal,
+            /// Only lets in who says `me` and `secret`.
+            Strict,
+            /// Cannot reach any website.
+            Lost,
+            /// Closes the connection at once.
+            Silent,
+        }
+
+        /// What a proxy on this computer was asked for, and its port.
+        struct FakeProxy {
+            port: u16,
+            log: Log,
+        }
+
+        impl FakeProxy {
+            fn start(is_encrypted: bool, mood: Mood) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let log = Log::default();
+                let kept = log.clone();
+                thread::spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        let log = kept.clone();
+                        let stream: Box<dyn Stream> = Box::new(stream);
+                        thread::spawn(move || {
+                            let stream = if is_encrypted {
+                                encrypt(stream)
+                            } else {
+                                stream
+                            };
+                            let _ = serve_as_proxy(stream, &log, mood);
+                        });
+                    }
+                });
+                Self { port, log }
+            }
+
+            fn url(&self, scheme: &str) -> String {
+                format!("{scheme}://proxy.test:{}", self.port)
+            }
+
+            fn taken(&self) -> Vec<String> {
+                std::mem::take(&mut self.log.lock().unwrap())
+            }
+        }
+
+        fn encrypt(stream: Box<dyn Stream>) -> Box<dyn Stream> {
+            let config = ServerConfig::builder_with_provider(Arc::new(crypto()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(CERTIFICATE)],
+                    PrivatePkcs8KeyDer::from(KEY).into(),
+                );
+            let connection = ServerConnection::new(Arc::new(config.unwrap())).unwrap();
+            Box::new(StreamOwned::new(connection, stream))
+        }
+
+        fn take<const N: usize>(stream: &mut dyn Stream) -> io::Result<[u8; N]> {
+            let mut bytes = [0; N];
+            stream.read_exact(&mut bytes)?;
+            Ok(bytes)
+        }
+
+        fn take_text(stream: &mut dyn Stream, length: u8) -> io::Result<String> {
+            let mut bytes = vec![0; length.into()];
+            stream.read_exact(&mut bytes)?;
+            Ok(String::from_utf8(bytes).unwrap())
+        }
+
+        /// Reads up to `end`, and leaves the rest.
+        fn take_until(stream: &mut dyn Stream, end: &str) -> io::Result<String> {
+            let mut text = String::new();
+            while !text.ends_with(end) {
+                text.push(take::<1>(stream)?[0].into());
+            }
+            Ok(text)
+        }
+
+        fn serve_as_proxy(mut stream: Box<dyn Stream>, log: &Log, mood: Mood) -> io::Result<()> {
+            let note = |text: String| log.lock().unwrap().push(text);
+            let [first] = take(&mut *stream)?;
+            if mood == Mood::Silent {
+                return Ok(());
+            }
+            let port = match first {
+                4 => {
+                    let [_, high, low, a, b, c, d] = take(&mut *stream)?;
+                    take_until(&mut *stream, "\0")?;
+                    let host = match [a, b, c, d] {
+                        [0, 0, 0, _] => take_until(&mut *stream, "\0")?.replace('\0', ""),
+                        address => Ipv4Addr::from(address).to_string(),
+                    };
+                    let port = u16::from_be_bytes([high, low]);
+                    note(format!("{host}:{port}"));
+                    let status = if mood == Mood::Lost { 91 } else { 90 };
+                    stream.write_all(&[0, status, 0, 0, 0, 0, 0, 0])?;
+                    port
+                }
+                5 => {
+                    let [count] = take(&mut *stream)?;
+                    let methods = take_text(&mut *stream, count)?;
+                    if mood != Mood::Strict {
+                        stream.write_all(&[5, 0])?;
+                    } else if !methods.contains('\u{2}') {
+                        stream.write_all(&[5, 0xFF])?;
+                        return Ok(());
+                    } else {
+                        stream.write_all(&[5, 2])?;
+                        let [_, length] = take(&mut *stream)?;
+                        let user = take_text(&mut *stream, length)?;
+                        let [length] = take(&mut *stream)?;
+                        let password = take_text(&mut *stream, length)?;
+                        let is_right = (&*user, &*password) == ("me", "secret");
+                        stream.write_all(&[1, u8::from(!is_right)])?;
+                    }
+                    let [_, _, _, kind] = take(&mut *stream)?;
+                    let host = match kind {
+                        1 => Ipv4Addr::from(take::<4>(&mut *stream)?).to_string(),
+                        3 => {
+                            let [length] = take(&mut *stream)?;
+                            take_text(&mut *stream, length)?
+                        }
+                        _ => Ipv6Addr::from(take::<16>(&mut *stream)?).to_string(),
+                    };
+                    let port = u16::from_be_bytes(take(&mut *stream)?);
+                    note(format!("{host}:{port}"));
+                    let status = if mood == Mood::Lost { 4 } else { 0 };
+                    stream.write_all(&[5, status, 0, 1, 0, 0, 0, 0, 0, 0])?;
+                    port
+                }
+                first => {
+                    let head = take_until(&mut *stream, "\r\n\r\n")?;
+                    let head = format!("{}{head}", char::from(first));
+                    let target = head.split(' ').nth(1).unwrap();
+                    note(target.to_owned());
+                    // This is `me:secret`.
+                    let is_known = head.contains("Basic bWU6c2VjcmV0\r\n");
+                    let status = match mood {
+                        Mood::Strict if !is_known => "407 Who Are You",
+                        Mood::Lost => "502 Bad Gateway",
+                        _ => "200 OK",
+                    };
+                    if !head.starts_with("CONNECT") {
+                        let answer = answer("", "web").replace("200 OK", status);
+                        return stream.write_all(answer.as_bytes());
+                    }
+                    write!(stream, "HTTP/1.1 {status}\r\n\r\n")?;
+                    target.rsplit(':').next().unwrap().parse().unwrap()
+                }
+            };
+            // What follows is for the website.
+            if port == 443 {
+                stream = encrypt(stream);
+            }
+            loop {
+                let head = take_until(&mut *stream, "\r\n\r\n")?;
+                assert!(!head.to_ascii_lowercase().contains("proxy"), "{head}");
+                let path = head.split(' ').nth(1).unwrap();
+                let answer = match path.split_once('?') {
+                    Some(("/to", target)) => redirect(target),
+                    _ => answer("", "web"),
+                };
+                stream.write_all(answer.as_bytes())?;
+            }
+        }
+
+        impl World {
+            /// The same, but with a proxy.
+            fn through(proxy: &str, exceptions: &str) -> Self {
+                let mut world = Self::new(None);
+                world.name("proxy.test", &["127.0.0.1"]);
+                world.name("site.test", &["2606:4700::1111", "1.1.1.1"]);
+                world.name("router.test", &["127.0.0.1"]);
+                world.name("localhost", &["127.0.0.1"]);
+                let proxies = Proxies::choose(Some(proxy), |name| {
+                    (name == "NO_PROXY").then(|| exceptions.to_owned())
+                });
+                let roots = RootCerts::from([Certificate::from_der(CERTIFICATE)]);
+                let internet = || world.internet.clone();
+                let client = client(&world.internet, &world.addresses, None);
+                world.client = client.through(&proxies.unwrap(), roots, internet, internet);
+                world
+            }
+
+            fn fetch(&self, address: &str) -> Result<Response, String> {
+                let result = self
+                    .client
+                    .fetch(&url(address), Kind::Document, None, false);
+                result.map_err(|error| error.to_string())
+            }
+
+            /// The names that were looked up here, and the addresses of connections.
+            fn taken(&self) -> Vec<String> {
+                let mut log = std::mem::take(&mut *self.internet.log.lock().unwrap());
+                log.sort();
+                log.dedup();
+                log
+            }
+        }
+
+        #[test]
+        fn only_the_proxy_hears_about_websites() {
+            for scheme in SCHEMES {
+                let proxy = FakeProxy::start(scheme == "https", Mood::Normal);
+                let world = World::through(&proxy.url(scheme), "");
+                let is_http = scheme.starts_with("http");
+                // These two are for proxies that only know addresses, as in curl.
+                let looks_up = ["socks4", "socks5"].contains(&scheme);
+                let host = if looks_up { "1.1.1.1" } else { "site.test" };
+                for (address, asked) in [
+                    ("https://site.test/", format!("{host}:443")),
+                    ("http://site.test:8080/a", format!("{host}:8080")),
+                ] {
+                    let page = world.fetch(address).unwrap();
+                    assert_eq!((&*page.body, page.is_local), (&b"web"[..], false));
+                    let asked = match address {
+                        "http://site.test:8080/a" if is_http => address.to_owned(),
+                        _ => asked,
+                    };
+                    assert_eq!(proxy.taken(), [asked], "{scheme}");
+                }
+                let mut expected = Vec::new();
+                if is_http {
+                    expected.push(format!("127.0.0.1:{}", proxy.port));
+                }
+                expected.push("proxy.test".into());
+                if looks_up {
+                    expected.push("site.test".into());
+                }
+                assert_eq!(world.taken(), expected, "{scheme}");
+
+                // Files for the page take the same way.
+                let page = page("https://site.test/");
+                for kind in [Kind::Stylesheet, Kind::Image] {
+                    let world = World::through(&proxy.url(scheme), "");
+                    let url = url("https://site.test/x");
+                    let file = world.client.fetch(&url, kind, Some(&page), false);
+                    assert_eq!(file.unwrap().body, b"web");
+                    assert_eq!(world.taken(), expected, "{scheme}");
+                    assert_eq!(proxy.taken(), [format!("{host}:443")]);
+                }
+            }
+        }
+
+        #[test]
+        fn nothing_goes_directly_if_the_proxy_fails() {
+            let gone = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = gone.local_addr().unwrap().port();
+            drop(gone);
+            for scheme in SCHEMES {
+                let world = World::through(&format!("{scheme}://proxy.test:{port}"), "");
+                let page = page("https://site.test/");
+                for address in ["https://site.test/", "http://1.1.1.1:8080/"] {
+                    let expected =
+                        format!("the proxy {scheme}://proxy.test:{port} cannot be reached");
+                    assert_eq!(world.fetch(address).unwrap_err(), expected);
+                    for kind in [Kind::Stylesheet, Kind::Image] {
+                        let address = address.replace("http:", "https:");
+                        let result = world.client.fetch(&url(&address), kind, Some(&page), false);
+                        assert_eq!(result.unwrap_err().to_string(), expected);
+                    }
+                }
+                world.name("proxy.test", &[]);
+                let error = world.fetch("http://site.test:80/").unwrap_err();
+                assert!(error.contains("the proxy"), "{scheme}: {error}");
+                let mut looked_up = world.taken();
+                looked_up.retain(|entry| !entry.starts_with("127.0.0.1:"));
+                match scheme {
+                    "socks4" | "socks5" => {
+                        // An address does not have to be looked up, but this resolver is
+                        // asked anyway.
+                        assert_eq!(looked_up, ["1.1.1.1", "proxy.test", "site.test"]);
+                    }
+                    _ => assert_eq!(looked_up, ["proxy.test"], "{scheme}"),
+                }
+            }
+        }
+
+        #[test]
+        fn proxies_are_not_asked_for_what_is_nearby() {
+            for scheme in SCHEMES {
+                let proxy = FakeProxy::start(scheme == "https", Mood::Normal);
+                let mut world = World::through(&proxy.url(scheme), "");
+                let nearby = [
+                    "localhost",
+                    "127.0.0.1",
+                    "192.168.1.1",
+                    "nas",
+                    "nas.local",
+                    "[::1]",
+                    "[::ffff:127.0.0.1]",
+                    "169.254.169.254",
+                    // On the internet, but here or next to it.
+                    &format!("[{OWN}]"),
+                    "[2a00:1:2:3:5::6]",
+                ];
+                world.client.reach.local = false;
+                for host in nearby {
+                    let error = world.fetch(&format!("http://{host}/")).unwrap_err();
+                    assert!(error.contains("--local"), "{scheme}: {host}: {error}");
+                }
+                assert_eq!((world.taken(), proxy.taken()), Default::default());
+
+                // A person can go there, but websites cannot.
+                world.client.reach.local = true;
+                let page = world.open("127.0.0.1", "/").unwrap();
+                assert_eq!((&*page.body, page.is_local), (&b"local"[..], true));
+                let page = world.open("localhost", "/").unwrap();
+                assert_eq!((&*page.body, page.is_local), (&b"local"[..], true));
+                assert!(world.image(&page, "127.0.0.1", "/").is_ok());
+                world.local_paths.lock().unwrap().clear();
+                world.taken();
+                let site = world.fetch("https://site.test/").unwrap();
+                for host in nearby {
+                    assert!(world.image(&site, host, "/").is_err(), "{host}");
+                    let target =
+                        format!("https://site.test/to?http://{host}:{}/", world.local.port());
+                    assert!(world.fetch(&target).is_err(), "{host}");
+                    let target = target
+                        .replace("https:", "http:")
+                        .replace("test/", "test:81/");
+                    // This proxy answers itself.
+                    if !scheme.starts_with("http") {
+                        let error = world.fetch(&target).unwrap_err();
+                        assert!(error.starts_with("the server points to"), "{error}");
+                    }
+                }
+                assert!(world.local_paths.lock().unwrap().is_empty());
+                let asked = proxy.taken();
+                assert!(!asked.is_empty());
+                assert!(!asked.iter().any(|one| one.contains("nas")), "{asked:?}");
+            }
+        }
+
+        #[test]
+        fn names_that_lead_nearby_are_refused_if_they_are_looked_up_here() {
+            for scheme in ["socks4", "socks5"] {
+                let proxy = FakeProxy::start(false, Mood::Normal);
+                let mut world = World::through(&proxy.url(scheme), "");
+                let error = world.fetch("http://router.test/").unwrap_err();
+                assert!(error.contains("NO_PROXY"), "{error}");
+                world.client.reach.local = false;
+                let error = world.fetch("http://router.test/").unwrap_err();
+                assert!(error.contains("--local"), "{error}");
+                assert!(proxy.taken().is_empty());
+
+                world.name("new.test", &["2606:4700::1111"]);
+                let result = world.fetch("http://new.test/");
+                if scheme == "socks4" {
+                    let error = result.unwrap_err();
+                    assert!(error.contains("no address that the proxy"), "{error}");
+                    assert!(proxy.taken().is_empty());
+                } else {
+                    assert!(result.is_ok());
+                    assert_eq!(proxy.taken(), ["2606:4700::1111:80"]);
+                }
+            }
+        }
+
+        #[test]
+        fn exceptions_follow_the_rules_without_a_proxy() {
+            let proxy = FakeProxy::start(false, Mood::Normal);
+            let exceptions = "site.test:8080,router.test,127.0.0.0/8";
+            let mut world = World::through(&proxy.url("socks5h"), exceptions);
+            let page = world.fetch("http://site.test:8080/").unwrap();
+            assert_eq!((&*page.body, page.is_local), (&b"web"[..], false));
+            assert!(proxy.taken().is_empty());
+            assert!(world.taken().contains(&"1.1.1.1:8080".to_owned()));
+            // They are still not a way in for websites.
+            for host in ["router.test", "127.0.0.1"] {
+                let local = world.open(host, "/").unwrap();
+                assert_eq!((&*local.body, local.is_local), (&b"local"[..], true));
+                assert!(world.image(&page, host, "/").is_err());
+            }
+            world.client.reach.local = false;
+            for host in ["router.test", "127.0.0.1"] {
+                let error = world.open(host, "/").unwrap_err().to_string();
+                assert!(error.contains("--local"), "{host}: {error}");
+            }
+            assert!(proxy.taken().is_empty());
+            world.taken();
+            assert!(world.fetch("https://site.test/").is_ok());
+            assert_eq!(proxy.taken(), ["site.test:443"]);
+            assert_eq!(world.taken(), ["proxy.test"]);
+        }
+
+        #[test]
+        fn logins_are_sent_but_never_shown() {
+            for scheme in ["http", "https", "socks5", "socks5h"] {
+                let proxy = FakeProxy::start(scheme == "https", Mood::Strict);
+                let address = proxy.url(scheme);
+                let with = |login: &str| {
+                    let address = address.replace("://", &format!("://{login}@"));
+                    World::through(&address, "")
+                };
+                for target in ["https://site.test/", "http://site.test:8080/"] {
+                    assert_eq!(with("me:secret").fetch(target).unwrap().body, b"web");
+                    let error = with("me:secret2").fetch(target).unwrap_err();
+                    let expected =
+                        format!("the proxy {address} does not accept the name and password");
+                    assert_eq!(error, expected, "{target}");
+                    let error = World::through(&address, "").fetch(target).unwrap_err();
+                    let expected = format!("the proxy {address} needs a name and a password");
+                    assert_eq!(error, expected, "{target}");
+                }
+            }
+        }
+
+        #[test]
+        fn errors_say_whether_it_is_the_proxy() {
+            let encrypted = FakeProxy::start(true, Mood::Normal);
+            let [normal, lost, silent] =
+                [Mood::Normal, Mood::Lost, Mood::Silent].map(|mood| FakeProxy::start(false, mood));
+            let target = "https://site.test/";
+            for (proxy, scheme, expected) in [
+                (
+                    &lost,
+                    "http",
+                    "cannot reach this server, and answers with status 502",
+                ),
+                (
+                    &lost,
+                    "socks4",
+                    "cannot reach this server: request rejected or failed",
+                ),
+                (
+                    &lost,
+                    "socks5h",
+                    "cannot reach this server: host unreachable",
+                ),
+                (&silent, "socks5h", "closes the connection"),
+                (&silent, "http", ""),
+                // Something else is there.
+                (&encrypted, "http", ""),
+                (&silent, "https", ""),
+            ] {
+                let login = if scheme == "socks4" { "" } else { "me:secret@" };
+                let address = proxy.url(scheme);
+                let given = address.replace("://", &format!("://{login}"));
+                let error = World::through(&given, "").fetch(target).unwrap_err();
+                let start = format!("the proxy {address} ");
+                assert!(error.starts_with(&start), "{scheme}: {error}");
+                assert!(error.contains(expected), "{scheme}: {error}");
+                assert!(!error.contains("secret"), "{error}");
+            }
+            // The website is checked in the same way as without a proxy.
+            let world = World::through(&normal.url("socks5h"), "");
+            let error = world.fetch("https://other.test/").unwrap_err();
+            assert!(error.contains("certificate"), "{error}");
+            assert!(!error.contains("the proxy"), "{error}");
+            // And so is the proxy.
+            world.name("wrong.test", &["127.0.0.1"]);
+            let address = encrypted.url("https").replace("proxy.test", "wrong.test");
+            let world = World::through(&address, "");
+            world.name("wrong.test", &["127.0.0.1"]);
+            let error = world.fetch(target).unwrap_err();
+            assert!(error.contains("cannot be reached: "), "{error}");
+            assert!(error.contains("certificate"), "{error}");
+        }
+
+        #[test]
+        fn names_of_tor_are_only_for_tor() {
+            let onion = "http://example.onion:80/";
+            let error = World::new(None).fetch(onion).unwrap_err();
+            assert!(error.contains("proxy for Tor"), "{error}");
+            for (scheme, exceptions, works) in [
+                ("socks5h", "", true),
+                ("socks4a", "", true),
+                ("http", "", true),
+                ("socks5", "", false),
+                ("socks5h", "example.onion", false),
+            ] {
+                let proxy = FakeProxy::start(false, Mood::Normal);
+                let world = World::through(&proxy.url(scheme), exceptions);
+                let result = world.fetch(onion);
+                assert_eq!(result.is_ok(), works, "{scheme}");
+                assert_eq!(proxy.taken().len(), usize::from(works));
+                let looked_up = world.taken();
+                assert!(!looked_up.iter().any(|name| name.contains("onion")));
+            }
+        }
+
+        #[test]
+        fn names_of_tor_are_checked_as_they_are_loaded() {
+            let tor = FakeProxy::start(false, Mood::Normal);
+            let other = FakeProxy::start(false, Mood::Normal);
+            let mut world = World::through(&tor.url("socks5h"), "");
+            let proxied = world.client.proxied.as_mut().unwrap();
+            // This one only takes addresses.
+            let other = World::through(&other.url("socks5"), "");
+            proxied.https = other.client.proxied.unwrap().https;
+            assert!(world.fetch("http://example.onion/").is_ok());
+            other.internet.log.lock().unwrap().clear();
+            let page = page("https://site.test/");
+            let image = url("http://example.onion/");
+            let result = world.client.fetch(&image, Kind::Image, Some(&page), false);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("proxy for Tor"), "{error}");
+            assert!(other.internet.log.lock().unwrap().is_empty());
+        }
+
+        /// What the library does today should not be all that keeps it from others.
+        #[test]
+        fn the_agent_of_a_proxy_cannot_be_used_for_anything_else() {
+            let proxy = FakeProxy::start(false, Mood::Normal);
+            let world = World::through(&proxy.url("socks5h"), "");
+            let (_, agent) = &world.client.proxied.as_ref().unwrap().https;
+            let request = agent
+                .get("http://site.test:80/")
+                .config()
+                .proxy(None)
+                .build();
+            assert!(request.call().is_err());
+            assert!(world.taken().is_empty());
+            assert!(proxy.taken().is_empty());
+
+            let timeouts = agent.config().timeouts();
+            assert_eq!(timeouts.connect, Some(Duration::from_secs(30)));
+            assert!(!format!("{agent:?}").contains("secret"));
+        }
     }
 }

@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
+use url::{ParseError, Url};
 
 use crate::net::Response;
 
@@ -24,11 +25,16 @@ pub fn decode_css(response: &Response) -> String {
     String::from_utf8_lossy(&css).into_owned()
 }
 
+/// What an HTML document is in.
+pub fn encoding(response: &Response) -> &'static Encoding {
+    find_encoding(response, declared_encoding(&response.body))
+}
+
 /// Goes by the first of these that is there: a mark at the start of the file,
 /// what the server says, `declared`, and what the bytes look like.
-fn decode<'a>(response: &'a Response, declared: Option<&'static Encoding>) -> Cow<'a, [u8]> {
+fn find_encoding(response: &Response, declared: Option<&'static Encoding>) -> &'static Encoding {
     let body = &response.body;
-    let encoding = Encoding::for_bom(body)
+    Encoding::for_bom(body)
         .map(|(encoding, _)| encoding)
         .or_else(|| Encoding::for_label(response.charset.as_ref()?.as_bytes()))
         .or(declared)
@@ -38,7 +44,12 @@ fn decode<'a>(response: &'a Response, declared: Option<&'static Encoding>) -> Co
             } else {
                 WINDOWS_1252
             }
-        });
+        })
+}
+
+fn decode<'a>(response: &'a Response, declared: Option<&'static Encoding>) -> Cow<'a, [u8]> {
+    let body = &response.body;
+    let encoding = find_encoding(response, declared);
     if encoding == UTF_8 {
         return Cow::Borrowed(body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body));
     }
@@ -138,6 +149,33 @@ pub fn visible(text: &str) -> String {
     spaced.filter(|&c| filter.keeps(c)).collect()
 }
 
+/// The address that `address` on a page means. Browsers send what comes after the `?` in
+/// the encoding of the page.
+pub fn join(base: &Url, address: &str, encoding: &'static Encoding) -> Result<Url, ParseError> {
+    Url::options()
+        .base_url(Some(base))
+        .encoding_override(Some(&|text| for_query(text, encoding.output_encoding())))
+        .parse(address)
+}
+
+/// Characters that `encoding` does not have become `&#1234;`, as in forms, but so that
+/// this does not end a part of the query.
+fn for_query<'a>(text: &'a str, encoding: &'static Encoding) -> Cow<'a, [u8]> {
+    let (bytes, _, has_others) = encoding.encode(text);
+    if !has_others {
+        return bytes;
+    }
+    let mut bytes = Vec::new();
+    for c in text.chars() {
+        let mut buffer = [0; 4];
+        match encoding.encode(c.encode_utf8(&mut buffer)) {
+            (_, _, true) => bytes.extend(format!("%26%23{}%3B", c as u32).into_bytes()),
+            (encoded, ..) => bytes.extend_from_slice(&encoded),
+        }
+    }
+    bytes.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,6 +189,7 @@ mod tests {
             content_type: "text/html".into(),
             charset: charset.map(Into::into),
             body: body.into(),
+            is_answer: false,
         };
         String::from_utf8_lossy(&decode_html(&response)).into_owned()
     }

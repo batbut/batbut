@@ -61,6 +61,8 @@ pub enum Declaration {
     TextAlign(TextAlign),
     TextDecoration(TextDecoration),
     VerticalAlign(VerticalAlign),
+    /// Whether it is only an empty place.
+    Hidden(bool),
     WhiteSpace(WhiteSpace),
     ListStyle(ListStyle),
     /// `None` is `auto`.
@@ -107,6 +109,7 @@ pub enum Property {
     TextAlign,
     TextDecoration,
     VerticalAlign,
+    Visibility,
     WhiteSpace,
     ListStyle,
     Margin(Side),
@@ -143,6 +146,7 @@ impl Property {
                 | Self::FontWeight
                 | Self::LineHeight
                 | Self::TextAlign
+                | Self::Visibility
                 | Self::WhiteSpace
                 | Self::ListStyle
         )
@@ -659,6 +663,7 @@ fn longhands(name: &str) -> Vec<Property> {
         "text-align" => vec![P::TextAlign],
         "text-decoration" | "text-decoration-line" => vec![P::TextDecoration],
         "vertical-align" => vec![P::VerticalAlign],
+        "visibility" => vec![P::Visibility],
         "white-space" => vec![P::WhiteSpace],
         "list-style" | "list-style-type" => vec![P::ListStyle],
         "position" => vec![P::Position],
@@ -797,6 +802,10 @@ fn longhand(property: Property, input: &mut Parser) -> Result<Declaration> {
         )?),
         Property::TextDecoration => Declaration::TextDecoration(text_decoration(input)?),
         Property::VerticalAlign => Declaration::VerticalAlign(vertical_align(input)?),
+        Property::Visibility => Declaration::Hidden(keyword(
+            input,
+            &[("visible", false), ("hidden", true), ("collapse", true)],
+        )?),
         Property::WhiteSpace => Declaration::WhiteSpace(keyword(
             input,
             &[

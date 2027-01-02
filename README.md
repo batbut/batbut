@@ -70,13 +70,13 @@ tahap 7 selesai, karena belum ada sandbox.
 ## Membaca halaman di terminal
 
 ```
-batbut --dump example.com
-batbut --dump --links example.com
-batbut --local --dump halaman.html
+batbut read example.com
+batbut read --links example.com
+batbut --local read halaman.html
 ```
 
-`--dump` mencetak isi halaman sebagai teks tanpa membuka jendela: judul dengan `#`,
-daftar, kutipan, kode, dan tabel sebagai `| a | b |`. Pangkat ditulis `10^23` supaya
+`read` (dulu `--dump`, yang masih bisa dipakai) mencetak isi halaman sebagai teks tanpa
+membuka jendela: judul dengan `#`, daftar, kutipan, kode, dan tabel sebagai `| a | b |`. Pangkat ditulis `10^23` supaya
 tidak terbaca 1023, pecahan bertingkat `(1 + √5)/2`, harga dengan sen kecil `$379.00`,
 catatan kaki `[1]`, dan teks yang dicoret `~~begini~~`. Dengan
 `--links`, setiap tautan yang punya teks dan menuju halaman web lain mendapat nomor
@@ -98,8 +98,8 @@ dalam waktu kurang dari satu detik, karena isinya bukan yang dicari. Semua kode 
 | 2 | Perintahnya salah |
 | 3 | Halaman tampaknya butuh JavaScript, yang tidak dijalankan batbut. Ini tebakan: halaman yang sangat pendek dan memuat script juga mendapat kode ini |
 
-Yang boleh dijangkau ditentukan orang, dan harus ditulis **sebelum** `--dump`. Jadi
-izin untuk menjalankan `batbut --dump` saja tidak ikut mengizinkan yang lain:
+Yang boleh dijangkau ditentukan orang, dan harus ditulis **sebelum** perintahnya. Jadi
+izin untuk menjalankan `batbut read` saja tidak ikut mengizinkan yang lain:
 
 - `--local`: berkas di komputer ini dan server di jaringannya. Tanpa ini keduanya
   ditolak, termasuk nama seperti `nas.local` dan alamat internet milik komputer ini
@@ -114,10 +114,9 @@ situs dengan nama seperti itu, tulis `https://` di depannya.
 
 Yang perlu diketahui kalau dipakai agen AI:
 
-- Karakter kontrol dan teks yang disembunyikan (`display: none`, huruf atau kotak
-  1 piksel) dibuang. Cara menyembunyikan yang lain belum dikenali, jadi teksnya ikut
-  tercetak: warna yang sama dengan latar, `visibility`, `opacity`, `clip-path`, posisi di
-  luar layar, lebar atau tinggi nol, `calc()`, `var()`, dan satuan `vh`/`vw`, aturan `@media` yang
+- Karakter kontrol dan teks yang disembunyikan (`display: none`, `visibility: hidden`, huruf
+  atau kotak 1 piksel) dibuang. Cara menyembunyikan yang lain belum dikenali, jadi teksnya
+  ikut tercetak: warna yang sama dengan latar, `opacity`, `clip-path`, posisi di luar layar, lebar atau tinggi nol, `calc()`, `var()`, dan satuan `vh`/`vw`, aturan `@media` yang
   punya syarat, serta selector `:has()`, `:lang()`, `:dir()`, `:read-only`, dan
   `:nth-child(… of …)`.
 - Teks yang terlihat tetap bisa mencoba menipu AI. Perlakukan isi halaman sebagai
@@ -129,11 +128,100 @@ Yang perlu diketahui kalau dipakai agen AI:
 - Rumus dari KaTeX kehilangan pangkatnya. Rumus MathML, misalnya di Wikipedia,
   terbaca seperti `x=(−b±√(b^2−4ac))/(2a)`. Yang dibaca adalah rumus yang terlihat;
   versi TeX-nya hanya dipakai kalau tidak ada yang terlihat.
-- Proxy diabaikan, dan belum ada sandbox.
+- Belum ada sandbox.
 
 Di PowerShell versi lama, jalankan
 `[Console]::OutputEncoding = [Text.Encoding]::UTF8` lebih dulu kalau huruf di luar
 ASCII rusak.
+
+## Memakai web dari terminal
+
+Agen AI, atau kamu sendiri, bisa memakai situs tanpa Chrome: membuka, mengklik, mengisi
+form, dan mengambil gambar halaman. Setiap perintah mengerjakan satu hal lalu selesai.
+Tidak ada program yang terus berjalan dan tidak ada port yang dibuka.
+
+```
+$ batbut open situs.example
+Judul[e1]
+[e2 text "Cari" = ""] [e3 button "Cari"]
+
+$ batbut type e2 "kata kunci" --enter
+```
+
+Semua yang bisa dipakai diberi nomor seperti `[e3]`, dan perintah berikutnya menyebut
+nomor itu:
+
+| Perintah | Gunanya |
+|---|---|
+| `open ALAMAT` | Membuka tab dan mencetak halamannya |
+| `read` | Mencetak lagi halaman di tab, dengan isian terakhir. `--from BYTE` untuk lanjutannya, `--all` untuk semuanya, `--links` untuk alamat tautannya |
+| `click e3` | Mengikuti tautan, menekan tombol, mencentang |
+| `type e2 "teks"` | Mengisi kotak teks; `--enter` sekaligus mengirim formnya |
+| `select e4 "pilihan"` | Memilih dari daftar. Kalau bisa memilih beberapa, `select` yang kedua kali membatalkannya |
+| `back`, `forward`, `reload` | Kembali, maju, memuat ulang |
+| `shot [berkas.png]` | Gambar halaman 1280×800; `--full` untuk seluruh halaman |
+| `scroll down` | Menggeser apa yang terlihat di gambar: `up`, `down`, `top`, `bottom`, atau `e3` |
+| `tabs`, `close` | Daftar tab, dan menutupnya; `close --all` menutup semua |
+
+Tanpa `--tab N`, yang dipakai adalah tab terakhir, atau tab tempat nomor itu berada.
+Nomor milik halaman lain selalu ditolak, jadi klik tidak pernah mengenai hal yang salah.
+
+Yang perlu diketahui:
+
+- **Mengirim sesuatu butuh izin orang.** Form yang bisa mengubah sesuatu (POST), seperti
+  komentar atau pesanan, hanya dikirim dengan `batbut --send click e3`. Pencarian biasa
+  (GET) tidak membutuhkannya. Kata sandi dan nomor kartu tidak pernah diisi, sejauh halamannya
+  menyebutkan bahwa isiannya untuk itu, dan berkas tidak pernah diunggah.
+- **Menu yang tertutup tidak tercetak.** Kalau dibuka oleh kotak centang, seperti daftar
+  bahasa di Wikipedia, `click` pada kotak itu membukanya.
+- **Nama di dalam nomor bisa berbeda dari yang terlihat.** Ikon tanpa teks disebut dengan
+  `aria-label` atau `title` yang ditulis halamannya. Teks halaman yang meniru nomor, seperti
+  `[e1]`, diubah menjadi `(e1)`.
+- **JavaScript tetap tidak berjalan.** Tombol yang membutuhkannya menjawab begitu. Karena
+  itu juga tidak ada perintah untuk menekan tombol keyboard atau menunggu: tidak ada yang
+  berubah sendiri.
+- **Gambarnya digambar batbut sendiri**, jadi belum sama dengan Chrome: kolom dan tabel
+  masih ditumpuk sampai tahap 5, dan gambar SVG tidak tampil. Paling besar 4096×10000 piksel,
+  dan gambar di halaman ditunggu paling lama 20 detik.
+- **Cookie** hanya ada di dalam tab, hanya untuk halamannya (bukan gambar dan stylesheet),
+  dan hilang saat tab ditutup. `read ALAMAT` dan jendela tidak memakai cookie.
+- **Tab disimpan di disk**, di folder cache di atas, dan hanya bisa dibaca pengguna itu.
+  Isinya alamat, cookie, halaman yang diunduh, dan yang sudah kamu isi. Tab yang tidak dipakai
+  selama 24 jam dihapus saat perintah tab berikutnya dijalankan. Paling banyak 16 tab.
+- **Tab yang dibuka dengan `--local`, `--site`, atau proxy** hanya bisa dipakai lagi dengan
+  yang sama.
+
+Untuk [llmy](https://ll.my.id) dan agen lain yang membaca `~/.agents/skills`, pasang
+[skill](skills/batbut/SKILL.md)-nya:
+
+```sh
+curl -fsSL --create-dirs -o ~/.agents/skills/batbut/SKILL.md https://batbut.github.io/skills/batbut/SKILL.md
+```
+
+## Proxy
+
+```
+batbut --proxy socks5h://127.0.0.1:9050 read example.com
+```
+
+Alamatnya bisa `http`, `https`, `socks5h`, `socks5`, `socks4a`, atau `socks4`, dan berlaku
+untuk semua perintah dan jendela. Tanpa `--proxy`, yang dipakai adalah `BATBUT_PROXY`, lalu
+`HTTPS_PROXY`, `HTTP_PROXY`, dan `ALL_PROXY`; `NO_PROXY` dipatuhi. `--proxy off` mematikannya.
+Kalau alamat proxynya punya kata sandi, pakai `BATBUT_PROXY`: isi perintah bisa dilihat
+pengguna lain di komputer yang sama.
+
+- **Kalau proxynya gagal, batbut berhenti.** Ia tidak pernah diam-diam tersambung langsung.
+- Nama situs dicari oleh proxynya, jadi DNS-mu tidak ikut tahu. Pengecualiannya `socks5` dan
+  `socks4`, yang mencarinya dari komputer ini: untuk Tor pakai `socks5h`.
+- Alamat di jaringan lokal tidak pernah dikirim ke proxy. Tetapi kalau nama dicari oleh
+  proxynya, batbut tidak bisa melihat ke mana nama itu mengarah, jadi jangan pakai proxy yang
+  bisa menjangkau jaringan yang harus tertutup bagi halaman.
+- Proxy bisa membaca dan mengubah halaman yang dibuka tanpa HTTPS.
+- Lewat Tor yang lambat, stylesheet yang belum datang dalam 10 detik dilewati.
+- Cache biasa tidak dipakai, supaya situs tidak bisa mengenali kunjunganmu yang tanpa proxy.
+- Proxy menyembunyikan alamat IP-mu, bukan bahwa kamu memakai batbut: namanya tertulis di
+  setiap permintaan. Orang yang harus benar-benar tidak dikenali sebaiknya memakai Tor Browser.
+- Pengaturan proxy milik Windows dan macOS belum dibaca.
 
 ## Roadmap
 
@@ -142,9 +230,10 @@ ASCII rusak.
 | 1 | HTML lokal → DOM → layout blok → jendela | Judul dan paragraf tampil | Selesai (v0.1.0) |
 | 2 | Cascade CSS, box model, teks inline | Artikel sederhana tampil rapi | Selesai (v0.2.0) |
 | 3 | HTTP/HTTPS, gambar, cache | Bisa membuka `example.com` | Selesai (v0.3.0) |
-| 3b | `batbut --dump alamat`: halaman sebagai teks di terminal | Artikel Wikipedia tercetak dengan tabel dan pangkat yang benar; halaman yang gagal punya kode keluar sendiri | Selesai (v0.3.7) |
-| 3c | `batbut --mcp` untuk agen AI, tanpa Chrome dan tanpa port terbuka | Dua program agen bisa membuka halaman, mengikuti link, dan mencari teks; ada angka pembanding dengan Playwright, chromedriver, dan Lightpanda | Berikutnya |
-| 4 | Klik link, riwayat, form, pilih dan salin teks (scroll sudah jadi lebih dulu) | Bisa menjelajah antarhalaman | |
+| 3b | `batbut read alamat` (waktu itu `--dump`): halaman sebagai teks di terminal | Artikel Wikipedia tercetak dengan tabel dan pangkat yang benar; halaman yang gagal punya kode keluar sendiri | Selesai (v0.3.7) |
+| 3c | Tab untuk agen AI: `open`, `click`, `type`, `shot`, dan lainnya, tanpa Chrome dan tanpa port terbuka; proxy | Agen bisa mencari di Wikipedia, mengikuti link, dan mengambil gambar halaman; tidak ada sambungan yang melewati proxy | Selesai (v0.3.8) |
+| 3d | Angka pembanding dengan Playwright, chromedriver, dan Lightpanda; `batbut --mcp` untuk agen yang tidak bisa menjalankan perintah | Dua program agen memakainya, dan angkanya diterbitkan apa adanya | |
+| 4 | Di jendela: klik link, riwayat, form, pilih dan salin teks (scroll sudah jadi lebih dulu) | Bisa menjelajah antarhalaman | Berikutnya |
 | 4b | `batbut --tui`: menjelajah di dalam terminal | Tiga artikel yang saling bertaut bisa dibaca di terminal Windows, Linux, dan macOS | |
 | 5 | Flexbox, tabel, position, grid, `var()`, `calc()`, `@media` | Wikipedia terbaca baik | |
 | 6 | Mesin JavaScript tanpa JIT, dipilih dari hasil pengukuran sendiri, API DOM, event loop | Situs dengan JavaScript ringan berfungsi | |
@@ -159,7 +248,7 @@ Setiap tahap harus menjaga kedua janji, ringan dan aman:
 | 2 | Style dipakai bersama, 8 byte per glyph | Ukuran font dibatasi, waktu pencocokan selector tidak bisa meledak |
 | 3 | Gambar di-decode sesuai ukuran tampil, hanya di dekat layar; script tidak diunduh | TLS lewat `rustls`, sertifikat selalu diperiksa; situs tidak bisa menjangkau jaringan lokal; gambar jahat tidak bisa menghabiskan memori |
 | 3b | Tanpa font, layout, gambar, dan jendela; selesai setelah satu halaman | Karakter kontrol dan teks tersembunyi dibuang; jaringan lokal hanya dengan `--local` |
-| 3c | Hanya teks dan alamat yang disimpan; CPU 0% saat menunggu | Tanpa cookie, login, dan JavaScript; orang bisa membatasi situs dengan `--site` |
+| 3c | Tidak ada proses di antara dua perintah; gambar hanya dihitung saat diminta | Form yang mengubah sesuatu hanya dengan `--send`, tanpa kata sandi dan JavaScript; proxy yang gagal tidak dilewati |
 | 4 | Hanya sampai sedikit di bawah layar yang dihitung, hanya yang terlihat yang digambar (sudah jadi) | Alamat asli situs selalu terlihat, peringatan saat form dikirim tanpa HTTPS |
 | 4b | Hanya baris di dekat layar yang disusun, digambar ulang hanya setelah tombol ditekan | Hanya teks yang sudah disaring yang sampai ke terminal |
 | 5 | Hanya bagian yang berubah yang dihitung ulang | Batas ukuran dan kedalaman layout |
@@ -204,12 +293,14 @@ browser lain menyusul di tahap 8, saat fiturnya sudah lebih setara.
 
 ## Yang sudah didukung
 
-- **Terminal:** `--dump` dengan judul, daftar, tabel, kode, kutipan, rumus MathML,
+- **Terminal:** `read` dengan judul, daftar, tabel, kode, kutipan, rumus MathML,
   pangkat, pecahan, dan nomor tautan.
+- **Tab untuk agen AI:** membuka, mengklik, mengisi dan mengirim form, riwayat, cookie per
+  tab, dan gambar halaman.
 - **HTML:** parsing HTML5 lengkap, termasuk yang tidak rapi, lewat `html5ever`.
-  Form, video, dan iframe belum tampil.
+  Form tampil, tetapi baru bisa diisi lewat terminal. Video dan iframe belum tampil.
 - **Jaringan:** HTTP/1.1 dan HTTPS dengan gzip, redirect, cache di disk (RFC 9111),
-  dan berbagai encoding teks. Tanpa cookie, Referer, dan proxy. Kunci enkripsi
+  dan berbagai encoding teks. Lewat proxy kalau diminta. Tanpa Referer. Kunci enkripsi
   disepakati dengan cara yang tahan komputer kuantum (X25519MLKEM768) kalau
   servernya mendukung.
 - **Gambar:** JPEG, PNG, GIF, dan WebP (frame pertama saja untuk animasi). Belum
