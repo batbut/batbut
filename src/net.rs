@@ -11,7 +11,6 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +30,8 @@ use crate::cookies::{self, Cookies};
 use crate::proxy::{Proxies, Server};
 
 const MAX_REDIRECTS: u32 = 10;
+/// What a tab remembers about a stylesheet if there was no answer.
+const NO_ANSWER: u16 = 504;
 /// For one line of a request, in bytes. Most servers refuse longer ones.
 const MAX_LINE: usize = 8 << 10;
 /// How long to remember where a server is.
@@ -214,6 +215,9 @@ pub struct Response {
     /// Whether this is what the server said to a form, without leading elsewhere. So
     /// the address alone is not enough to get it again; see [`Ask::Answer`].
     pub is_answer: bool,
+    /// Whether a tab can show it again. Only matters for answers, because others can be
+    /// asked for again.
+    pub is_kept: bool,
 }
 
 /// What a [`Client`] can get. A person at a window can go anywhere, but programs
@@ -244,8 +248,6 @@ pub struct Client {
     is_tab: bool,
     /// Whether to use what the tab has as it is.
     is_resuming: bool,
-    /// Whether the tab had the document, while resuming.
-    has_document: AtomicBool,
     /// Whether to ask for the document again even if the one that is there is fresh.
     is_reloading: bool,
     cookies: Option<Arc<Cookies>>,
@@ -324,7 +326,6 @@ impl Client {
             cache,
             is_tab: false,
             is_resuming: false,
-            has_document: AtomicBool::new(false),
             is_reloading: false,
             cookies: None,
             reach: Reach {
@@ -507,13 +508,14 @@ impl Client {
         fingerprint: u64,
         page: Option<&Origin>,
     ) -> Result<Response, Error> {
-        let gone = || Error("the answer to this form is gone; send the form again".into());
+        let gone = "the form was sent, but its answer is not here anymore. Sending it again can \
+                    do the same thing twice";
+        let gone = || Error(gone.into());
         let trusted = self.trusts(page);
         let cache = self.cache.as_ref().filter(|_| self.is_tab);
         let entry = cache.and_then(|cache| cache.get(&answer_key(&url, fingerprint)));
         let entry = entry.filter(|entry| trusted || !entry.is_local);
         let answer = entry.and_then(|entry| Answer::kept(entry).ok());
-        self.has_document.store(answer.is_some(), Relaxed);
         answer
             .ok_or_else(gone)?
             .into_response(url, Kind::Document, true)
@@ -604,6 +606,9 @@ impl Client {
         let cache = self.cache.as_ref();
         let cache = cache.filter(|_| self.is_tab || !has_cookies);
 
+        // The answers that only lead elsewhere.
+        let mut waiting: Vec<(String, Answer)> = Vec::new();
+
         for _ in 0..=MAX_REDIRECTS {
             let key = self.key(&url, kind, page);
             let cached = cache.filter(|_| form.is_none());
@@ -617,20 +622,14 @@ impl Client {
                 reuse || (is_fresh && !was_sent && !may_differ)
             });
             let usable = usable.and_then(|entry| Answer::kept(entry).ok());
-            if self.is_resuming {
-                match kind {
-                    Kind::Document => self.has_document.store(usable.is_some(), Relaxed),
-                    // There was no answer when the page was opened, and waiting for one
-                    // again each time somebody types something would take long.
-                    Kind::Stylesheet if usable.is_none() && self.has_document.load(Relaxed) => {
-                        return refuse("this file did not arrive when the page was opened");
-                    }
-                    _ => {}
-                }
-            }
+            // What a tab shows must not be lost if there is nothing to show instead.
+            let waits = self.is_tab && kind == Kind::Document && form.is_none();
+            let is_new = usable.is_none();
+            let mut is_kept = true;
             let answer = match usable {
                 Some(answer) => answer,
                 None => {
+                    let was_there = cached.is_some();
                     let answer = self.ask(Step {
                         url: &url,
                         kind,
@@ -642,17 +641,37 @@ impl Client {
                         is_same_site,
                         is_redirected,
                         deadline,
-                    })?;
-                    if let Some(cache) = cache {
-                        self.keep(cache, &url, &key, kind, form.is_some(), &answer);
+                    });
+                    // Waiting for it again each time somebody types something would take
+                    // long.
+                    if answer.is_err()
+                        && let Some(cache) = cache
+                        && self.is_tab
+                        && kind == Kind::Stylesheet
+                        && !was_there
+                    {
+                        cache.put(&key, NO_ANSWER, false, &Headers::default(), b"");
+                    }
+                    let answer = answer?;
+                    if let Some(cache) = cache.filter(|_| !waits) {
+                        is_kept = self.keep(cache, &url, &key, kind, form.is_some(), &answer);
                     }
                     answer
                 }
             };
 
             let Some(location) = answer.location() else {
+                if let Some(cache) = cache.filter(|_| waits && answer.has_content()) {
+                    for (key, answer) in &waiting {
+                        self.keep(cache, &url, key, kind, false, answer);
+                    }
+                    if is_new {
+                        self.keep(cache, &url, &key, kind, false, &answer);
+                    }
+                }
                 let mut response = answer.into_response(url, kind, form.is_some())?;
                 response.url.set_fragment(fragment.as_deref());
+                response.is_kept = is_kept;
                 return Ok(response);
             };
             let Ok(next) = url.join(location) else {
@@ -681,6 +700,9 @@ impl Client {
             is_same_site &= cookies::is_same_site(&url, &next);
             is_redirected = true;
             url = next;
+            if waits && is_new {
+                waiting.push((key, answer));
+            }
         }
         refuse("the server keeps pointing to other addresses")
     }
@@ -697,6 +719,7 @@ impl Client {
         format!("{reader}{kind:?} {site} {url}")
     }
 
+    /// Returns whether the page that was asked for is in the cache now.
     fn keep(
         &self,
         cache: &Cache,
@@ -705,7 +728,7 @@ impl Client {
         kind: Kind,
         was_sent: bool,
         answer: &Answer,
-    ) {
+    ) -> bool {
         let Answer {
             status,
             is_local,
@@ -717,14 +740,15 @@ impl Client {
             // One that leads elsewhere is not what a person gets to see.
             if self.is_tab && answer.location().is_none() {
                 let key = answer_key(url, fingerprint(body));
-                cache.put(&key, *status, *is_local, headers, body);
+                return cache.put(&key, *status, *is_local, headers, body);
             }
         } else if self.is_tab || (*status == 200 && !(*is_local && kind == Kind::Document)) {
             // Pages of local servers are only kept for the tab. They can use the network
             // they are shown in, and the cache may have them from another one, such as a
             // café.
-            cache.put(key, *status, *is_local, headers, body);
+            return cache.put(key, *status, *is_local, headers, body);
         }
+        false
     }
 
     /// Asks the server, or sends it the form.
@@ -933,6 +957,11 @@ impl Answer {
         self.headers.get("location").filter(|_| is_elsewhere)
     }
 
+    /// Whether there is anything to show. Pages can explain what is wrong.
+    fn has_content(&self) -> bool {
+        self.status == 200 || !self.body.is_empty()
+    }
+
     fn into_response(self, url: Url, kind: Kind, is_answer: bool) -> Result<Response, Error> {
         let Self {
             status,
@@ -954,6 +983,7 @@ impl Answer {
             charset,
             body,
             is_answer,
+            is_kept: true,
         })
     }
 }
@@ -1124,6 +1154,7 @@ fn read_file(url: Url, max_size: u64) -> Result<Response, Error> {
         charset: None,
         body,
         is_answer: false,
+        is_kept: true,
     })
 }
 
@@ -1147,6 +1178,7 @@ fn decode_data_url(url: Url) -> Result<Response, Error> {
         charset,
         body,
         is_answer: false,
+        is_kept: true,
     })
 }
 

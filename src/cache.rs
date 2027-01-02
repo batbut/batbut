@@ -31,6 +31,8 @@ const MAX_START: usize = 8 << 10;
 const MAX_TAB_START: usize = 128 << 10;
 /// At the end of the names of files that are removed last in a tab.
 const PAGE: &str = ".page";
+/// The same for the stylesheets of a tab.
+const STYLE: &str = ".style";
 /// Everything that is needed to use the response again.
 const KEPT_HEADERS: [&str; 9] = [
     "age",
@@ -155,11 +157,18 @@ impl Cache {
         })
     }
 
-    /// Keeps a response if that is allowed and useful. Problems with the disk
-    /// only mean that it has to be downloaded again.
-    pub fn put(&self, key: &str, status: u16, is_local: bool, headers: &Headers, body: &[u8]) {
+    /// Keeps a response if that is allowed and useful. Problems with the disk usually
+    /// only mean that it has to be downloaded again. Returns whether it is there now.
+    pub fn put(
+        &self,
+        key: &str,
+        status: u16,
+        is_local: bool,
+        headers: &Headers,
+        body: &[u8],
+    ) -> bool {
         if !(self.is_tab || headers.can_be_stored()) {
-            return;
+            return false;
         }
         let now = seconds(SystemTime::now());
         let length = body.len();
@@ -173,9 +182,11 @@ impl Cache {
         } else {
             MAX_START
         };
-        if start.len() <= most && self.write(key, start.as_bytes(), body).is_ok() {
+        let is_kept = start.len() <= most && self.write(key, start.as_bytes(), body).is_ok();
+        if is_kept {
             let _ = self.make_room((start.len() + length) as u64);
         }
+        is_kept
     }
 
     /// Makes sure that the server is asked before a response is used again, because
@@ -236,9 +247,15 @@ impl Cache {
                 let length = metadata.len().next_multiple_of(BLOCK);
                 let path = file.path();
                 // Without its page, a tab would have to ask for it again, and what is
-                // used next may not be what was read. Images are only missing.
-                let is_page = path.to_string_lossy().ends_with(PAGE);
-                files.push((is_page, metadata.modified()?, length, path));
+                // used next may not be what was read. Without its stylesheets, hidden
+                // text appears until they are there again. Images are only missing.
+                let name = path.to_string_lossy();
+                let rank = match () {
+                    () if name.ends_with(PAGE) => 2,
+                    () if name.ends_with(STYLE) => 1,
+                    () => 0,
+                };
+                files.push((rank, metadata.modified()?, length, path));
             }
         }
         let mut total: u64 = files.iter().map(|(_, _, length, _)| length).sum();
@@ -262,11 +279,11 @@ impl Cache {
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
         // The key starts with the kind of the file, or says that a form was answered.
-        let is_page = self.is_tab
-            && ["Document ", "Answer "]
-                .iter()
-                .any(|kind| key.starts_with(kind));
-        let end = if is_page { PAGE } else { "" };
+        let end = match key.split(' ').next() {
+            Some("Document" | "Answer") if self.is_tab => PAGE,
+            Some("Stylesheet") if self.is_tab => STYLE,
+            _ => "",
+        };
         self.folder.join(format!("{:016x}{end}", hasher.finish()))
     }
 
@@ -593,12 +610,20 @@ pub(crate) mod tests {
         let none = Headers::default();
         tab.put("Document a", 200, false, &none, &[0; 5000]);
         tab.put("Answer a", 200, false, &none, &[0; 5000]);
+        tab.put("Stylesheet a", 200, false, &none, &[0; 5000]);
         for i in 0..50 {
             tab.put(&format!("Image {i}"), 200, false, &none, &[0; 5000]);
         }
         assert!(tab.get("Document a").is_some());
         assert!(tab.get("Answer a").is_some());
+        assert!(tab.get("Stylesheet a").is_some());
         assert!(tab.get("Image 0").is_none());
+        // Nor can many stylesheets push out the page.
+        for i in 0..50 {
+            tab.put(&format!("Stylesheet {i}"), 200, false, &none, &[0; 5000]);
+        }
+        assert!(tab.get("Document a").is_some());
+        assert!(tab.get("Stylesheet a").is_none());
         let size = || {
             let files = fs::read_dir(&folder.0).unwrap();
             files

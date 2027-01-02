@@ -559,6 +559,9 @@ fn typed(element: &Element, text: &str) -> Result<String, String> {
         if let Some(most) = most.filter(|&most| typed > most) {
             return Err(format!("the page wants a number up to {most}"));
         }
+        if kind == "range" {
+            return Ok(nearest(element, &text).to_string());
+        }
     }
     // Browsers count like JavaScript.
     let length = text.encode_utf16().count();
@@ -653,7 +656,7 @@ pub(crate) fn value(input: &Element) -> Cow<'_, str> {
     let value = get(input, "value").unwrap_or_default();
     match input_type(input) {
         "range" => nearest(input, value).to_string().into(),
-        "datetime-local" if is_valid("datetime-local", value) => value.replace(' ', "T").into(),
+        "datetime-local" if is_valid("datetime-local", value) => short_time(value).into(),
         "color" if !is_valid("color", value) => "#000000".into(),
         kind if !value.is_empty() && !is_valid(kind, value) => "".into(),
         kind => {
@@ -679,38 +682,66 @@ fn number(input: &Element, name: &str) -> Option<f64> {
 /// More steps than this are not exact anyway.
 const MAX_STEPS: f64 = 1e9;
 
-/// What a slider has for `value`: a whole number of steps from where it starts.
+/// What a slider has for `value`: a whole number of steps away from `min`, or else from
+/// what the page has in it.
 fn nearest(input: &Element, value: &str) -> f64 {
     let least = number(input, "min").unwrap_or(0.0);
     let most = number(input, "max").unwrap_or(100.0).max(least);
     let value = value.parse().ok().filter(|_| is_valid("range", value));
-    let is_set = value.is_some();
     let value = value.unwrap_or(least / 2.0 + most / 2.0).clamp(least, most);
     let step = get(input, "step").unwrap_or_default().trim_ascii();
-    // Without `min`, the steps start at what the page had at first.
-    if step.eq_ignore_ascii_case("any") || (is_set && number(input, "min").is_none()) {
+    if step.eq_ignore_ascii_case("any") {
         return value;
     }
     let step = number(input, "step").filter(|&step| step > 0.0);
     let step = step.unwrap_or(1.0);
-    let mut steps = ((value - least) / step + 0.5).floor();
-    if steps > MAX_STEPS {
+    let first = number(input, "min").or_else(|| number(input, "value"));
+    let first = first.unwrap_or(0.0);
+
+    // Without this, three steps of 0.1 would be 0.30000000000000004.
+    let digits = |number: f64| {
+        let number = number.to_string();
+        number.split_once('.').map_or(0, |(_, end)| end.len())
+    };
+    let digits = digits(first).max(digits(step));
+    let after = |steps: f64| {
+        let exact = first + steps * step;
+        let scale = 10_f64.powi(digits.min(15) as i32);
+        let is_exact = digits > 15 || (exact * scale).abs() > MAX_EXACT;
+        if is_exact {
+            exact
+        } else {
+            (exact * scale).round() / scale
+        }
+    };
+    let mut steps = ((value - first) / step + 0.5).floor();
+    if steps.abs() > MAX_STEPS {
         return value;
     }
-    if least + steps * step > most {
+    if after(steps) > most {
         steps -= 1.0;
+    } else if after(steps) < least {
+        steps += 1.0;
     }
-    // Without this, three steps of 0.1 would be 0.30000000000000004.
-    let digits = |name: &str| {
-        let number = get(input, name).unwrap_or_default();
-        number
-            .split_once('.')
-            .map_or(0, |(_, end)| end.len().min(15))
-    };
-    let scale = 10_f64.powi(digits("min").max(digits("step")) as i32);
-    let exact = least + steps.max(0.0) * step;
-    let rounded = (exact * scale).round() / scale;
-    if rounded.is_finite() { rounded } else { exact }
+    Some(after(steps))
+        .filter(|found| (least..=most).contains(found))
+        .unwrap_or(value)
+}
+
+/// Whole numbers up to here have all their digits.
+const MAX_EXACT: f64 = 9e15;
+
+/// A date and time in the shortest form, as browsers send it.
+fn short_time(value: &str) -> String {
+    let value = value.replace(' ', "T");
+    let (value, part) = value.split_once('.').unwrap_or((&value, ""));
+    let part = part.trim_end_matches('0');
+    if !part.is_empty() {
+        return format!("{value}.{part}");
+    }
+    let has_seconds = value.matches(':').count() == 2;
+    let short = value.strip_suffix(":00").filter(|_| has_seconds);
+    short.unwrap_or(value).to_owned()
 }
 
 /// An option of a `<select>`.
@@ -835,9 +866,10 @@ pub fn option(
         meant.collect()
     };
     // No value may come before a text, because only the text can be seen.
+    let is_a_name = loose_names.contains(&loose);
     let same = [
         choose(&|place| names[place] == printed),
-        choose(&|place| values[place] == wanted && !loose_names.contains(&loose)),
+        choose(&|place| !is_a_name && values[place] == wanted),
     ];
     if let Some(same) = same.iter().find(|same| !same.is_empty()) {
         // Some lists have a heading with the same text, which is turned off.
@@ -2151,6 +2183,18 @@ mod tests {
     }
 
     #[test]
+    fn many_options_with_one_value_do_not_take_long() {
+        let dom = page(&format!(
+            "<select id=x>{}",
+            "<option value=y>a".repeat(60_000)
+        ));
+        let start = std::time::Instant::now();
+        assert_eq!(option(&dom, find(&dom, "x"), "y", |_| true), Ok(0));
+        // This took minutes.
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
     fn sliders_and_times_are_sent_as_browsers_do() {
         for (html, expected) in [
             ("type=range value=5 min=10 max=20", "10"),
@@ -2169,10 +2213,55 @@ mod tests {
                 "2026-01-02T03:04",
             ),
             ("type=datetime-local value='2026-01-02'", ""),
+            (
+                "type=datetime-local value=2026-01-02T03:00",
+                "2026-01-02T03:00",
+            ),
+            (
+                "type=datetime-local value=2026-01-02T03:04:00",
+                "2026-01-02T03:04",
+            ),
+            (
+                "type=datetime-local value=2026-01-02T03:04:00.000",
+                "2026-01-02T03:04",
+            ),
+            (
+                "type=datetime-local value=2026-01-02T03:04:00.5",
+                "2026-01-02T03:04:00.5",
+            ),
+            (
+                "type=datetime-local value=2026-01-02T03:04:05.120",
+                "2026-01-02T03:04:05.12",
+            ),
+            ("type=time value=03:04:00", "03:04:00"),
+            ("type=range min=0 max=1 step=1e-3 value=0.5", "0.5"),
+            ("type=range min=0 max=1 step=1e-1 value=0.3", "0.3"),
+            ("type=range min=1e-2 max=1 step=1e-2 value=0.07", "0.07"),
+            ("type=range min=5e-1 max=10 step=1 value=2.5", "2.5"),
+            ("type=range min=0 max=1000 step=1.5e1 value=46", "45"),
+            ("type=range max=0.3 step=0.1 value=0.3", "0.3"),
+            ("type=range max=50 step=7 value=120", "50"),
+            ("type=range min=-10 max=10 step=4 value=-9", "-10"),
         ] {
             let dom = page(&format!("<input id=x {html}>"));
             let input = element(&dom, find(&dom, "x")).unwrap();
             assert_eq!(value(input), expected, "{html}");
+        }
+        for (html, typed, expected) in [
+            ("max=50 step=5 value=10", "12", "10"),
+            ("max=50 step=5 value=12", "3", "2"),
+            ("max=50 step=5 value=12", "0", "2"),
+            ("max=50 step=5 value=12", "50", "47"),
+            ("min=0 max=1 step=1e-2", "0.25", "0.25"),
+            ("min=0 max=1 step=any", "0.123", "0.123"),
+        ] {
+            let mut dom = page(&format!("<input id=x type=range {html}>"));
+            let node = find(&dom, "x");
+            // The steps are still the same the second time.
+            for _ in 0..2 {
+                edit(&mut dom, node, &Edit::Text(typed.into())).unwrap();
+                assert_eq!(value(element(&dom, node).unwrap()), expected, "{html}");
+            }
         }
         for (html, typed, works) in [
             ("type=range max=10", "99", false),

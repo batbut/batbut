@@ -190,6 +190,7 @@ mod tests {
             charset: charset.map(Into::into),
             body: body.into(),
             is_answer: false,
+            is_kept: true,
         };
         String::from_utf8_lossy(&decode_html(&response)).into_owned()
     }

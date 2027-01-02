@@ -64,6 +64,8 @@ pub struct Page {
     /// Whether it is what a server said to a form, so that asking again means sending
     /// the form again.
     is_answer: bool,
+    /// See [`Response::is_kept`].
+    is_kept: bool,
     /// Whether this is for reading rather than for looking at.
     for_reading: bool,
     /// What to change in the document once it is there.
@@ -156,6 +158,7 @@ impl Page {
             form: Form::Html,
             encoding: UTF_8,
             is_answer: false,
+            is_kept: true,
             for_reading: false,
             left: Left::default(),
             fingerprint: 0,
@@ -285,6 +288,11 @@ impl Page {
     /// Whether the page is from a server on this computer or its network.
     pub fn is_local(&self) -> bool {
         self.origin.as_ref().is_some_and(|origin| origin.is_local)
+    }
+
+    /// Whether a tab can show it again, if it is an answer.
+    pub fn is_kept(&self) -> bool {
+        self.is_kept
     }
 
     /// Whether the page is the answer to a form that was sent.
@@ -471,6 +479,7 @@ impl Page {
                     self.encoding = text::encoding(&response);
                 }
                 self.is_answer = response.is_answer;
+                self.is_kept = response.is_kept;
                 self.origin = Some(Origin {
                     url: response.url.clone(),
                     is_local: response.is_local,
@@ -1036,6 +1045,7 @@ mod tests {
                 status: 200,
                 is_local: false,
                 is_answer: false,
+                is_kept: true,
                 content_type: "text/html".into(),
                 charset: None,
                 body,

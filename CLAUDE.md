@@ -98,11 +98,14 @@ gaya bawaan browser ada di `ua.css`.
   sistem tidak dipakai, dan nama situs tidak ditanyakan ke DNS dari sini.
 - Setiap perintah tab adalah satu proses; keadaannya di `tabs/<N>/` di folder cache.
   Siapa pun yang memakai atau menutup tab harus memegang `lock`-nya dulu (`Tabs::wait`), dan yang
-  menutup menghapus `state` lebih dulu. Saat melanjutkan tab, stylesheet yang dulu tidak datang
-  tidak diminta lagi.
+  menutup menghapus `state` lebih dulu. Kuncinya dilepas sebelum mencetak (`show`). Stylesheet
+  yang tidak dijawab dicatat (`NO_ANSWER`) supaya tidak ditunggu lagi di setiap perintah. Halaman
+  yang tampil hanya diganti oleh jawaban yang ada isinya.
   Nomor `[e12]` unik di semua tab, dan baru mulai dari 1 lagi setelah sehari tanpa tab.
   Hanya yang terlihat yang bisa diklik; kotak centang yang disembunyikan tetapi digambar oleh
-  `<label>`-nya mendapat nomor di label itu. Teks halaman yang menirunya diubah. Isian disimpan sebagai `Edit` dan
+  `<label>`-nya mendapat nomor di label itu. Tombol yang memuat label seperti itu tidak boleh
+  ditulis ulang jadi satu nomor (`is_small_button`), karena nomor di dalamnya akan menunjuk ke
+  teks lain. Teks halaman yang menirunya diubah. Isian disimpan sebagai `Edit` dan
   diulang setelah halamannya di-parse; `fingerprint` (hash isi berkasnya) memastikan halamannya
   masih sama, dan juga kunci untuk jawaban form, karena banyak jawaban bisa beralamat sama.
   `is_local` di `Place` menjaga supaya memuat ulang halaman internet tidak bisa menjangkau
@@ -145,7 +148,7 @@ gaya bawaan browser ada di `ua.css`.
   `MAX_WAITING_PIXELS` (`loader.rs`),
   `MAX_PARAGRAPH`, `MAX_SPANS`, dan `MAX_SAVED_BLOCKS` (`layout.rs`), `MAX_LAYERS`
   dan `MAX_GLYPH_BYTES` (`paint.rs`), `MAX_CONTROLS`, `MAX_TYPED`, `MAX_SENT`,
-  `MAX_WORDS`, dan `MAX_FORM_NAME` (`forms.rs`), `MAX_NAME`, `MAX_ROLE`, `MAX_OPTIONS`, `MAX_OPTION`, dan `MAX_BUTTON_NODES`
+  `MAX_WORDS`, dan `MAX_FORM_NAME` (`forms.rs`), `MAX_NAME`, `MAX_ROLE`, `MAX_HINTS`, `MAX_OPTIONS`, `MAX_OPTION`, dan `MAX_BUTTON_NODES`
   (`read.rs`), `MAX_ROWS`, `MAX_COLUMNS`, `MAX_CHOSEN`, dan `MAX_DOTS` untuk kotak isian
   (`layout.rs`), `MAX_WIDTH`, `MAX_HEIGHT`, dan `MAX_TIME` (`shot.rs`), semua `MAX_` di
   `tabs.rs` (yang disimpan di disk) dan `cookies.rs`. Kalau batasnya tercapai, sisa halaman tampil

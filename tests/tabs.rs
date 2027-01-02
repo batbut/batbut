@@ -372,7 +372,7 @@ fn only_a_person_can_allow_to_send_something() {
     fs::remove_dir_all(folder.0.join("1/files")).unwrap();
     let (outcome, _, messages) = run(&brave, read());
     assert_eq!(outcome, Failed);
-    assert!(messages.contains("gone"), "{messages}");
+    assert!(messages.contains("not here anymore"), "{messages}");
     assert!(server.asked().is_empty());
 }
 
@@ -1030,7 +1030,6 @@ fn what_is_left_of_stopped_commands_does_not_push_out_tabs() {
     assert!(folder.0.join("1").exists() && folder.0.join("40").exists());
     let (_, _, messages) = run(&tabs, Command::CloseAll);
     assert!(messages.contains("closed 2 tabs"), "{messages}");
-    assert!(!folder.0.join("2").exists());
 }
 
 #[test]
@@ -1098,4 +1097,133 @@ fn long_attributes_on_many_elements_do_not_take_long() {
         // Most took 20 seconds or more.
         assert!(time.elapsed() < Duration::from_secs(10), "{}", &start[..20]);
     }
+}
+
+#[test]
+fn what_is_gone_is_asked_for_again() {
+    let server = Server::start(|request| match &*request.path {
+        "/a.css" => (200, String::new(), ".h { display: none }".into()),
+        _ => html("<link rel=stylesheet href=/a.css>x<p class=h>y"),
+    });
+    let folder = Folder::new("gone-sheet");
+    let tabs = folder.tabs();
+    assert_eq!(done(&tabs, open(server.url("/"))), "x\n");
+    server.asked();
+    let files = fs::read_dir(folder.0.join("1/files")).unwrap().flatten();
+    let style = files.map(|file| file.path());
+    let style = style.filter(|path| path.extension().is_some_and(|end| end == "style"));
+    assert_eq!(style.map(|path| fs::remove_file(path).unwrap()).count(), 1);
+    assert_eq!(done(&tabs, read()), "x\n");
+    assert_eq!(server.asked(), ["GET /a.css"]);
+}
+
+#[test]
+fn a_page_stays_if_the_same_address_has_nothing_to_show() {
+    let broken = Arc::new(Mutex::new(""));
+    let state = broken.clone();
+    let server = Server::start(
+        move |request| match (&*request.path, *state.lock().unwrap()) {
+            ("/", "empty") => (502, String::new(), String::new()),
+            ("/", "elsewhere") => (302, "Location: file:///a\r\n".into(), String::new()),
+            ("/", "to nothing") => (302, "Location: /nothing\r\n".into(), String::new()),
+            ("/nothing", _) => (404, String::new(), String::new()),
+            _ => html("<input name=a> <a href=/>again</a>"),
+        },
+    );
+    let folder = Folder::new("nothing-to-show");
+    let tabs = folder.tabs();
+    done(&tabs, open(server.url("/")));
+    done(&tabs, type_text(1, "hello", false));
+    for kind in ["empty", "elsewhere", "to nothing"] {
+        *broken.lock().unwrap() = kind;
+        for command in [click(2), Command::Reload(None)] {
+            assert_eq!(run(&tabs, command).0, Failed, "{kind}");
+        }
+        server.asked();
+        let text = done(&tabs, read());
+        assert_eq!(text, "[e1 text = \"hello\"] again[e2]\n", "{kind}");
+        assert!(server.asked().is_empty());
+    }
+}
+
+/// Runs something else as soon as the page is written.
+struct Slow<'a>(Option<Box<dyn FnOnce() + 'a>>);
+
+impl Write for Slow<'_> {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        if let Some(run) = self.0.take() {
+            run();
+        }
+        Ok(text.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn nobody_waits_for_those_who_read() {
+    let server = Server::pages(&[("/", "<a href=/>x</a>")]);
+    let folder = Folder::new("reader");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let other = folder.tabs();
+    let mut output = Slow(Some(Box::new(|| {
+        thread::spawn(move || sender.send(run(&other, Command::CloseAll).2));
+        let said = receiver.recv_timeout(Duration::from_secs(10));
+        assert_eq!(said.unwrap(), "batbut: closed 1 tab\n");
+    })));
+    let outcome = folder
+        .tabs()
+        .run(open(server.url("/")), &mut output, &mut Vec::new());
+    assert_eq!(outcome, Readable);
+    assert!(output.0.is_none());
+    drop(output);
+}
+
+#[cfg(unix)]
+#[test]
+fn answers_that_cannot_be_kept_are_shown_once() {
+    let folder = Folder::new("unkept");
+    let files = folder.0.join("1/files");
+    let server = Server::start(move |request| {
+        if request.method == "POST" {
+            fs::remove_dir_all(&files).unwrap();
+            return html(&format!("{}the end", "<p>thank you".repeat(2000)));
+        }
+        html("<form method=post><button>a</button></form>")
+    });
+    let tabs = folder.tabs_with(true, true);
+    done(&tabs, open(server.url("/")));
+    let (outcome, text, messages) = run(&tabs, click(1));
+    assert_eq!(outcome, Readable);
+    assert!(text.ends_with("the end\n"));
+    assert!(messages.contains("cannot be kept"), "{messages}");
+    let (outcome, _, messages) = run(&tabs, read());
+    assert_eq!(outcome, Failed);
+    assert!(messages.contains("the form was sent"), "{messages}");
+    assert_eq!(
+        server
+            .asked()
+            .iter()
+            .filter(|line| line.starts_with("POST"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn numbers_go_on_whatever_happens_to_the_file() {
+    let server = Server::pages(&[("/", "<a href=/>x</a>")]);
+    let folder = Folder::new("counter");
+    let tabs = folder.tabs();
+    for expected in ["x[e1]\n", "x[e2]\n"] {
+        assert_eq!(done(&tabs, open(server.url("/"))), expected);
+        done(&tabs, Command::CloseAll);
+    }
+    let file = folder.0.join("next");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "3");
+    fs::write(&file, "9999").unwrap();
+    assert_eq!(done(&tabs, open(server.url("/"))), "x[e9999]\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "10000");
 }

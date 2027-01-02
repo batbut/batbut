@@ -243,19 +243,21 @@ impl Cookie {
             Some(domain) => {
                 let domain = Host::parse(domain).ok()?.to_string();
                 let is_name = matches!(url.host(), Some(Host::Domain(_)));
-                let can_share = is_name && !is_public_suffix(&domain);
                 // Every host can name itself. Others have to be above it.
                 if domain != host && !(is_name && is_below(host, &domain)) {
                     return None;
                 }
-                // If they seem to belong to other people, only the host gets it. That
-                // is a guess, and a login should not fail because of it.
-                let is_sure = !domain.trim_end_matches('.').contains('.')
-                    || SHARED_DOMAINS.contains(&domain.trim_end_matches('.'));
-                match can_share {
-                    true => (domain, true),
-                    false if is_sure && domain != host => return None,
-                    false => (host.to_owned(), false),
+                // If they seem to belong to other people, only the host gets it, and
+                // those below it. That is a guess, and a login should not fail because of
+                // it. It stays apart from one that is set without a domain.
+                let can_share = |domain: &str| is_name && !is_public_suffix(domain);
+                let is_top = !domain.trim_end_matches('.').contains('.');
+                if can_share(&domain) {
+                    (domain, true)
+                } else if is_top && domain != host {
+                    return None;
+                } else {
+                    (host.to_owned(), can_share(host))
                 }
             }
         };
@@ -394,7 +396,12 @@ fn is_public_suffix(domain: &str) -> bool {
         return true;
     };
     let is_short = name.len() <= 3 || SHARED_NAMES.contains(&name);
-    SHARED_DOMAINS.contains(&domain)
+    // Here the names are further down, such as a.s3.amazonaws.com or a.uc.r.appspot.com.
+    let is_deep = ["amazonaws.com", "r.appspot.com"]
+        .iter()
+        .any(|end| domain == *end || is_below(domain, end));
+    is_deep
+        || SHARED_DOMAINS.contains(&domain)
         || (end.len() == 2 && is_short)
         || (name == "blogspot" && is_public_suffix(end))
 }
@@ -567,6 +574,14 @@ mod tests {
         let line = ["s=1; Domain=ing.nl; Path=/"];
         assert_eq!(sent(from, &line, from), "s=1");
         assert_eq!(sent(from, &line, "https://a.ing.nl/"), "");
+        // One with a domain and one without are not the same.
+        let over = "s=; Domain=ing.nl; Path=/; Max-Age=0";
+        assert_eq!(sent(from, &["s=2; Path=/", over], from), "s=2");
+        assert_eq!(sent(from, &[line[0], over], from), "");
+        let from = "https://www.weebly.com/";
+        let line = ["s=1; Domain=.weebly.com; Path=/"];
+        assert_eq!(sent(from, &line, from), "s=1");
+        assert_eq!(sent(from, &line, "https://a.weebly.com/"), "");
     }
 
     #[test]
@@ -596,6 +611,9 @@ mod tests {
             ("a.web.app", "web.app"),
             ("a.desa.id", "desa.id"),
             ("a.workers.dev", "workers.dev"),
+            ("a.amazonaws.com", "amazonaws.com"),
+            ("a.s3.amazonaws.com", "s3.amazonaws.com"),
+            ("a.uc.r.appspot.com", "uc.r.appspot.com"),
             ("a.blogspot.co.id", "blogspot.co.id"),
             ("a.test.", "test."),
             ("a.co.id.", "co.id."),

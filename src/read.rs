@@ -8,6 +8,7 @@
 //! With [`Marks`], everything that a person could use has its number behind it, as in
 //! `Next page[e12]`, and nothing that the page says can look like such a mark.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -68,6 +69,8 @@ const MAX_FRAME: usize = 1500;
 const MAX_NAME: usize = 200;
 /// Of the attribute `role`, which can be very long and on every element.
 const MAX_ROLE: usize = 64;
+/// What is read to find a name for one link or button without words, in bytes.
+const MAX_HINTS: usize = 4096;
 /// Options of a `<select>` that are listed besides the chosen ones, and how long each
 /// can be, in characters.
 const MAX_OPTIONS: usize = 10;
@@ -913,7 +916,11 @@ impl<'a> Reader<'a> {
             _ => None,
         };
         let is_label = |element: &Element| element.name.local == local_name!("label");
-        let (mut controls, mut named) = (Vec::new(), HashMap::new());
+        let name_in = |element: &'a Element, attribute: &LocalName| {
+            let name = element.attribute(attribute);
+            name.filter(|name| name.len() <= MAX_ADDRESS)
+        };
+        let (mut controls, mut labels) = (Vec::new(), Vec::new());
         for node in dom.page_nodes() {
             let Some(element) = element(node) else {
                 continue;
@@ -924,18 +931,38 @@ impl<'a> Reader<'a> {
             {
                 controls.push((node, element));
             } else if is_label(element)
-                && let Some(name) = element.attribute(&local_name!("for"))
+                && let Some(name) = name_in(element, &local_name!("for"))
             {
-                named.entry(name).or_insert(node);
+                labels.push((node, name));
             }
         }
         // What is inside of something hidden has no style of its own.
-        let hidden = self.hidden_controls(controls.iter().map(|(node, _)| *node));
-        for (node, field) in controls {
-            if !hidden.contains(&node) {
-                continue;
+        let all = controls.iter().map(|(node, _)| *node);
+        let hidden = self.hidden(all.chain(labels.iter().map(|(node, _)| *node)));
+        controls.retain(|(node, _)| hidden.contains(node));
+        // Only the first element with an id has it, and the first label that can be seen
+        // stands for it.
+        let ids = controls
+            .iter()
+            .filter_map(|(_, field)| name_in(field, &local_name!("id")));
+        let mut first: HashMap<&str, Option<NodeId>> = ids.map(|id| (id, None)).collect();
+        if !first.is_empty() {
+            for node in dom.page_nodes() {
+                let id = element(node).and_then(|element| name_in(element, &local_name!("id")));
+                if let Some(place) = id.and_then(|id| first.get_mut(id)) {
+                    place.get_or_insert(node);
+                }
             }
-            let id = field.attribute(&local_name!("id"));
+        }
+        let mut named = HashMap::new();
+        for (node, name) in labels {
+            if !hidden.contains(&node) {
+                named.entry(name).or_insert(node);
+            }
+        }
+        for (node, field) in controls {
+            let id = name_in(field, &local_name!("id"));
+            let id = id.filter(|id| first.get(id) == Some(&Some(node)));
             let around = std::iter::successors(dom.node(node).parent, |&id| dom.node(id).parent);
             let around = around.take(MAX_NEAR).find(|&parent| {
                 element(parent).is_some_and(|element| {
@@ -949,20 +976,20 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Those of `controls`, which are in document order, that nobody can see.
-    fn hidden_controls(&self, controls: impl Iterator<Item = NodeId>) -> HashSet<NodeId> {
+    /// Those of `nodes` that nobody can see.
+    fn hidden(&self, nodes: impl Iterator<Item = NodeId>) -> HashSet<NodeId> {
         let dom = self.source.dom;
-        let mut controls: HashSet<NodeId> = controls.collect();
-        let mut next = (!controls.is_empty()).then_some(Dom::DOCUMENT);
+        let mut nodes: HashSet<NodeId> = nodes.collect();
+        let mut next = (!nodes.is_empty()).then_some(Dom::DOCUMENT);
         while let Some(node) = next {
             let is_element = matches!(dom.node(node).data, NodeData::Element(_));
             let is_shown = !is_element || !self.is_unseen(node);
             if is_shown {
-                controls.remove(&node);
+                nodes.remove(&node);
             }
             next = dom.next(node, is_shown);
         }
-        controls
+        nodes
     }
 
     /// Whether nobody can see `node` or anything in it.
@@ -1820,6 +1847,7 @@ impl<'a> Reader<'a> {
         let removed = self.reading.text[start..].chars().count();
         self.column = self.column.saturating_sub(removed);
         self.reading.text.truncate(start);
+        while self.marks.pop_if(|mark| mark.range.end > start).is_some() {}
         // What these are about is gone.
         (self.gap, self.glue, self.number_end) = (None, None, None);
         for landmark in [&mut self.main, &mut self.target, &mut self.named_target] {
@@ -1861,19 +1889,26 @@ impl<'a> Reader<'a> {
             let name = quotable(name, MAX_NAME);
             (!name.is_empty()).then(|| format!(" \"{name}\""))
         };
+        // The same long attributes can be on many elements, and have nothing to see.
+        let left = Cell::new(MAX_HINTS);
+        let written_hint = |text: &str| {
+            let text = &text[..text.floor_char_boundary(left.get())];
+            left.set(left.get() - text.len());
+            written(text)
+        };
         let dom = self.source.dom;
         let hint = |data: &NodeData| match data {
             NodeData::Element(element) => HINTS
                 .iter()
                 .filter_map(|name| forms::get(element, name))
-                .find_map(written),
+                .find_map(written_hint),
             _ => None,
         };
         let icon = || {
             let mut icon = None;
             let _ = self.look_inside(node, |id, data| {
-                icon = hint(data).or_else(|| written(&icon_title(dom, id)?));
-                icon.is_none().then_some(())
+                icon = hint(data).or_else(|| written_hint(&icon_title(dom, id)?));
+                (icon.is_none() && left.get() > 0).then_some(())
             });
             icon
         };
@@ -1992,7 +2027,11 @@ impl<'a> Reader<'a> {
     /// Whether a button only has a few words on it.
     fn is_small_button(&self, button: NodeId) -> bool {
         let mut length = 0;
-        let small = self.look_inside(button, |_, data| {
+        let small = self.look_inside(button, |id, data| {
+            // A mark in a text that is replaced would be about something else then.
+            if self.drawn.contains_key(&id) {
+                return None;
+            }
             let text = match data {
                 NodeData::Text(text) => text,
                 NodeData::Element(element) if element.name.local == local_name!("img") => {
@@ -2533,6 +2572,7 @@ impl<'a> Reader<'a> {
 
 /// Writes the marks that belong behind text, and moves everything after them.
 fn write_marks(reading: &mut Reading, mut marks: Vec<PlacedMark>) {
+    debug_assert!(marks.is_sorted_by(|a, b| a.range.end <= b.range.start));
     let old = std::mem::take(&mut reading.text);
     let mut text = String::with_capacity(old.len() + 8 * marks.len());
     let mut written = 0;
@@ -2675,6 +2715,8 @@ pub(crate) fn is_opening(c: char) -> bool {
             | '〖'
             | '⦅'
             | '⦗'
+            | '\u{2E55}'
+            | '\u{2E57}'
             | '﹇'
     )
 }
@@ -2698,6 +2740,8 @@ pub(crate) fn is_closing(c: char) -> bool {
             | '〗'
             | '⦆'
             | '⦘'
+            | '\u{2E56}'
+            | '\u{2E58}'
             | '﹈'
     )
 }
@@ -2714,7 +2758,9 @@ fn is_e(c: char) -> bool {
         'e' | 'E' | 'ｅ' | 'Ｅ' | 'È'..='Ë' | 'è'..='ë' | 'Ē'..='ě' | 'Ǝ' | 'ǝ' | 'Ȅ'..='ȇ'
         | 'Ȩ' | 'ȩ' | 'Ɇ' | 'ɇ' | 'Ḕ'..='ḝ' | 'Ẹ'..='ệ' | 'ᴇ' | 'ᵉ' | 'ₑ' | 'ᴱ'
         | 'Ε' | 'Έ' | 'ε' | 'έ' | 'ϵ' | 'Е' | 'е' | 'Ѐ' | 'ѐ' | 'Ё' | 'ё' | 'Є' | 'є' | 'ҽ' | 'Ҽ'
-        | 'Ꭼ' | 'ꭼ' | 'ⴹ' | 'ꓰ' | '℮' | 'ℯ' | 'ℰ' | 'ⅇ' | '∊' | 'ꬲ' | 'Ⓔ' | 'ⓔ' | '⒠'
+        | '\u{1D92}' | '\u{1F10}'..='\u{1F1D}' | '\u{1F72}' | '\u{1F73}' | '\u{1FC8}'
+        | '\u{1FC9}' | '\u{22FF}' | '\u{2C78}' | '\u{AB33}' | '\u{AB34}' | '\u{10286}'
+        | '\u{118A6}' | '\u{118AE}' | 'Ꭼ' | 'ꭼ' | 'ⴹ' | 'ꓰ' | '℮' | 'ℯ' | 'ℰ' | 'ⅇ' | '∊' | 'ꬲ' | 'Ⓔ' | 'ⓔ' | '⒠'
         | '🄔' | '🄴' | '🅔' | '🅴' | '🇪' | 'ɛ' | 'Ɛ' | 'ⲉ' | 'Ⲉ' | 'ə' | 'Ə' | 'ә' | 'Ә' | '∈')
         || is_for_formulas(c)
 }
@@ -4746,6 +4792,83 @@ mod tests {
     }
 
     #[test]
+    fn buttons_with_controls_that_their_labels_draw_keep_their_marks() {
+        let hidden = "type=checkbox hidden";
+        for (html, expected) in [
+            (
+                format!(
+                    "<button>Filter <input id=n {hidden}><label for=n>Menu</label></button> after"
+                ),
+                "Filter [e2 checkbox off] Menu[e1] after",
+            ),
+            (
+                format!("<button>Buy <label for=c>x</label></button><input id=c {hidden}>"),
+                "Buy [e2 checkbox off] x[e1]",
+            ),
+            (
+                format!("<button>In <label>stock<input {hidden}></label></button>"),
+                "In [e2 checkbox off] stock[e1]",
+            ),
+            (
+                format!("<button><label for=nav>☰</label></button><input id=nav {hidden}>"),
+                "[e2 checkbox off] ☰[e1]",
+            ),
+        ] {
+            assert_eq!(marked(&html).text, expected, "{html}");
+        }
+        // Marks at the wrong place would let this through at one of these distances, or
+        // be in the middle of a character. The check for it is in `marked`.
+        let button = format!(
+            "<button>{}<input id=n {hidden}><label for=n>“ü”</label></button> ",
+            "“".repeat(60)
+        );
+        for count in 0..120 {
+            let page = format!("{button}{}[e1 button \"Read more\"]", ".".repeat(count));
+            let text = marked(&page).text;
+            assert!(text.contains("(e1 button \"Read more\"]"), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_labels_that_can_be_seen_draw_a_control() {
+        let box_of = |id: &str| format!("<input type=checkbox hidden id={id}>");
+        let html = format!(
+            "{}<label hidden for=a>x</label><div hidden><label for=a>y</label></div>
+             <label for=a>Yes</label>",
+            box_of("a")
+        );
+        assert_eq!(marked(&html).text, "[e1 checkbox off] Yes");
+        // Both labels are for the first one.
+        let html = format!(
+            "{}<label for=a>One</label> {}<label for=a>two</label>",
+            box_of("a"),
+            box_of("a")
+        );
+        assert_eq!(marked(&html).text, "[e1 checkbox off] One two");
+        let html = format!("<p id=a>x</p>{}<label for=a>One</label>", box_of("a"));
+        assert_eq!(marked(&html).text, "x\n\nOne");
+    }
+
+    #[test]
+    fn titles_without_anything_to_see_do_not_take_long() {
+        let titles = (0..60).map(|i| format!("<b class=q{i} title='{}'>", "\u{200B}".repeat(4000)));
+        let page = format!(
+            "<div><a href=x>{}</div>{}",
+            titles.collect::<String>(),
+            "<div> </div>".repeat(300)
+        );
+        let start = std::time::Instant::now();
+        marked(&page);
+        // This took about 15 seconds.
+        assert!(start.elapsed() < std::time::Duration::from_secs(8));
+        // A short one is still found.
+        assert_eq!(
+            marked("<a href=x><b><i title=Next></i></b></a>").text,
+            "[e1 link \"Next\"]"
+        );
+    }
+
+    #[test]
     fn pages_cannot_make_up_marks() {
         for (html, expected) in [
             ("[e12] [E12 link] [e1", "(e12) (E12 link] (e1"),
@@ -4765,6 +4888,11 @@ mod tests {
                 "[\u{2800}e12] [ɛ12] [\u{1D6C6}1] [<s>e12</s>] 〖e1〗 ⦗e2⦘ ﹇e3﹈ ⦅e4⦆",
                 "(\u{2800}e12) (ɛ12) (\u{1D6C6}1) (~~e12~~) （e1） （e2） （e3） （e4）",
             ),
+            (
+                "[\u{1F73}1] [\u{1F10}1] [\u{1FC9}1] [\u{22FF}1] [\u{2C78}1] [\u{AB34}1] [\u{118A6}1]",
+                "(\u{1F73}1) (\u{1F10}1) (\u{1FC9}1) (\u{22FF}1) (\u{2C78}1) (\u{AB34}1) (\u{118A6}1)",
+            ),
+            ("\u{2E55}e1\u{2E56} \u{2E57}e2\u{2E58}", "（e1） （e2）"),
             ("[[e1]] [e[e1]", "[(e1)] [e(e1)"),
             ("a<sup><a>e1</a></sup>", "a^(e1)"),
             ("<table><tr><td>[e1]<td>b</table>", "| (e1) | b |"),
@@ -4945,6 +5073,11 @@ mod tests {
             "</b>",
             "<fieldset disabled>",
             "<legend>",
+            "<label>",
+            "<label for=k>",
+            "</label>",
+            "<input type=checkbox id=k hidden title='“[e9]'>",
+            "<input type=radio name=a hidden>",
             "<noscript>",
             "[",
             "e",
@@ -4972,7 +5105,7 @@ mod tests {
         ];
         let mut number = numbers(0x0E12_0E12);
         let url = Url::parse("https://a.test/").unwrap();
-        for _ in 0..3000 {
+        for _ in 0..4000 {
             let html: String = (0..number(60))
                 .map(|_| pieces[number(pieces.len())])
                 .collect();

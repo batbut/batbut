@@ -203,12 +203,18 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<(Flags, Task), Stri
     }
 }
 
-/// What to say about a flag. What comes after the `=` can be the password of a proxy.
+/// The part of an argument that can be repeated. What comes after it can be the password
+/// of a proxy, however the flag was written.
+fn name_of(arg: &str) -> &str {
+    let end = arg.find(|c: char| c.is_whitespace() || "=:/@".contains(c));
+    &arg[..end.unwrap_or(arg.len())]
+}
+
 fn unknown(flag: &str) -> String {
-    let name = flag.split('=').next().unwrap_or_default();
+    let name = name_of(flag);
     match name {
         "--proxy" | "--site" | "--tab" | "--from" if name != flag => {
-            format!("{name} needs a space after it, not =")
+            format!("{name} and what it needs have to be two arguments, with a space between them")
         }
         _ => format!("{} is unknown", text::visible(name)),
     }
@@ -256,7 +262,8 @@ impl Rest {
                 Some(flag @ ("--local" | "--site" | "--proxy" | "--send")) => {
                     return Err(format!("{flag} has to come before the command"));
                 }
-                Some(flag) if flag.starts_with("--") => {
+                // With one dash, it is only text, unless it can have a password.
+                Some(flag) if flag.starts_with("--") || name_of(flag) == "-proxy" => {
                     return Err(unknown(flag));
                 }
                 _ => rest.words.push_back(arg),
@@ -301,8 +308,10 @@ impl Rest {
         ];
         let flag = flags.iter().find(|(is_set, _)| *is_set);
         let word = || {
-            let word = self.words.front()?;
-            Some(format!("\"{}\"", text::visible(&word.to_string_lossy())))
+            let word = self.words.front()?.to_string_lossy();
+            let name = name_of(&word);
+            let end = if name == word { "" } else { "…" };
+            Some(format!("\"{}{end}\"", text::visible(name)))
         };
         flag.map(|(_, name)| (*name).to_owned()).or_else(word)
     }
@@ -682,11 +691,26 @@ mod tests {
         }
         for wrong in [
             "--proxy=http://me:secret@a.test read b.test",
+            "--proxy:http://me:secret@a.test read b.test",
+            "-proxy=http://me:secret@a.test read b.test",
+            "-proxy http://me:secret@a.test read b.test",
             "read b.test --proxy=http://me:secret@a.test",
             "read b.test --prox=http://me:secret@a.test",
+            "read b.test -proxy=http://me:secret@a.test",
+            "read -proxy=http://me:secret@a.test",
+            "click -proxy=http://me:secret@a.test",
+            "read b.test http://me:secret@a.test",
         ] {
-            assert!(!task(wrong).unwrap_err().contains("secret"), "{wrong}");
+            let error = task(wrong).unwrap_err();
+            assert!(!error.contains("secret"), "{wrong}: {error}");
         }
+        let flag = "--proxy http://me:secret@a.test";
+        for args in [&[flag, "read", "b.test"][..], &["read", "b.test", flag]] {
+            let error = parse(args.iter().map(OsString::from)).unwrap_err();
+            assert!(error.contains("two arguments") && !error.contains("secret"));
+        }
+        // This is a number.
+        assert!(matches!(tab("type e1 -5"), Command::Type { text, .. } if text == "-5"));
         assert_eq!(task("a.test"), Ok(Task::Window("a.test".into())));
         assert_eq!(task("./read"), Ok(Task::Window("./read".into())));
         assert_eq!(task("--version"), Ok(Task::Version));

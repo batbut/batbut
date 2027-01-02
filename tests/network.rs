@@ -498,7 +498,8 @@ fn a_tab_keeps_the_answers_to_forms_apart() {
     });
     let tab = Tab::new("answers");
     let url = server.url("/page");
-    let gone = "the answer to this form is gone; send the form again";
+    let gone = "the form was sent, but its answer is not here anymore. Sending it again can do \
+                the same thing twice";
     let kept = |body: &str| Ask::Answer(fingerprint(body.as_bytes()));
     assert_eq!(get(&tab.client(), &url).unwrap(), "GET /page ");
     assert_eq!(

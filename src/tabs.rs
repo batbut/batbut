@@ -260,7 +260,8 @@ impl Tabs {
             None => (self.create(talk)?, true),
         };
         let opened = self.go(&mut tab, talk, |loader| Page::open_for_reading(url, loader));
-        if is_new && !tab.folder.join("state").exists() {
+        // If it worked, it may already be somebody else's.
+        if is_new && opened.is_err() && !tab.folder.join("state").exists() {
             self.discard(tab.number, Ok(tab.lock))?;
         }
         opened
@@ -313,6 +314,10 @@ impl Tabs {
             tab.state.push(place);
         }
         tab.save()?;
+        if visit.page.is_answer() && !visit.page.is_kept() {
+            (talk.say)("the form was sent, but its answer cannot be kept, so this is all of it");
+            return self.show(tab, &visit, Part::All, false, talk);
+        }
         self.show(tab, &visit, Part::Start, false, talk)
     }
 
@@ -650,7 +655,7 @@ impl Tabs {
     fn close(&self, tab: Option<u32>, talk: &mut Talk) -> Result<Outcome> {
         let number = tab.or_else(|| self.last_used());
         let number = number.ok_or("there are no tabs")?;
-        if !self.path(number).is_dir() {
+        if !self.path(number).is_dir() || self.is_starting(number) {
             return Err(format!(
                 "there is no tab {number}; to see them: batbut tabs"
             ));
@@ -679,7 +684,9 @@ impl Tabs {
     fn close_all(&self, talk: &mut Talk) -> Result<Outcome> {
         let mut count = 0;
         for number in self.numbers() {
-            count += u32::from(self.discard(number, self.wait(number))?);
+            if !self.is_starting(number) {
+                count += u32::from(self.discard(number, self.wait(number))?);
+            }
         }
         (talk.say)(&match count {
             1 => "closed 1 tab".into(),
@@ -697,6 +704,8 @@ impl Tabs {
         links: bool,
         talk: &mut Talk,
     ) -> Result<Outcome> {
+        // Everything is saved, and whoever reads this can take long.
+        let _ = tab.lock.unlock();
         let Visit { page, problem } = visit;
         let (number, place) = (tab.number, tab.state.place());
         let mut is_first = true;
@@ -952,15 +961,14 @@ impl Tabs {
     fn create(&self, talk: &mut Talk) -> Result<Tab> {
         let all = self.numbers();
         let (left_over, mut numbers): (Vec<u32>, Vec<u32>) =
-            all.iter().partition(|&&number| self.is_left_over(number));
+            all.iter().partition(|&&number| self.is_unused(number));
         for number in left_over {
-            // A new one is free for a moment before its lock is taken.
-            let age = self.used(number).and_then(|used| used.elapsed().ok());
-            if age.is_some_and(|age| age > MAX_START) {
+            if !self.is_starting(number) {
                 self.remove_unused(number);
             }
         }
-        numbers.sort_by_key(|&number| self.used(number));
+        // Others can use them in the meantime, so each time is only read once.
+        numbers.sort_by_cached_key(|&number| self.used(number));
         let extra = (numbers.len() + 1).saturating_sub(MAX_TABS);
         for &number in &numbers[..extra] {
             if self.remove_unused(number) {
@@ -999,12 +1007,18 @@ impl Tabs {
         }
     }
 
-    /// Whether a folder is only what is left of a command that was stopped, and not a
-    /// tab that somebody opens right now.
-    fn is_left_over(&self, number: u32) -> bool {
+    /// Whether nothing is open in a folder, and nobody is opening something there. It
+    /// is what is left of a command that was stopped, or a tab right before it is locked.
+    fn is_unused(&self, number: u32) -> bool {
         let folder = self.path(number);
         let lock = File::options().write(true).open(folder.join("lock"));
-        !folder.join("state").exists() && lock.is_ok_and(|lock| lock.try_lock().is_ok())
+        !folder.join("state").exists() && lock.map_or(true, |lock| lock.try_lock().is_ok())
+    }
+
+    /// Whether somebody may be about to lock a new tab. To close it, one is too early.
+    fn is_starting(&self, number: u32) -> bool {
+        let age = self.used(number).and_then(|used| used.elapsed().ok());
+        self.is_unused(number) && age.is_none_or(|age| age <= MAX_START)
     }
 
     fn close_old(&self) {
@@ -1042,11 +1056,13 @@ impl Tabs {
         let next = first
             .checked_add(count)
             .ok_or("there are no numbers left")?;
-        file.set_len(0).map_err(unsaved)?;
+        // It is never empty, so a full disk or a command that is stopped cannot make the
+        // numbers start again.
+        let text = next.to_string();
         let mut file = &file;
         io::Seek::rewind(&mut file).map_err(unsaved)?;
-        file.write_all(next.to_string().as_bytes())
-            .map_err(unsaved)?;
+        file.write_all(text.as_bytes()).map_err(unsaved)?;
+        file.set_len(text.len() as u64).map_err(unsaved)?;
         Ok(first)
     }
 }
