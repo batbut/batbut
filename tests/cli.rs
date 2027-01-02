@@ -254,7 +254,8 @@ fn pages_stay_open_between_commands() {
 #[test]
 fn the_skill_only_has_commands_that_exist() {
     let home = Home::new("skill");
-    let skill = include_str!("../skills/batbut/SKILL.md");
+    // Git can write it with other ends of lines on Windows.
+    let skill = include_str!("../skills/batbut/SKILL.md").replace("\r\n", "\n");
     let examples = skill.split("```sh\n").nth(1).unwrap();
     let examples = examples.split("```").next().unwrap();
     let mut count = 0;
